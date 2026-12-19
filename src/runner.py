@@ -353,6 +353,119 @@ class _ProposedADMMBeamformer:
         )
 
 
+class _CompressedADMMBeamformer:
+    """Stateful wrapper around solve_consensus_admm_mvdr for low-rank / warm-started ablations.
+
+    Tracks exact unicast edge bytes AND wireless 1-hop broadcast bytes honestly per step,
+    including scalar kappa normalization overhead.
+    """
+
+    def __init__(
+        self,
+        *,
+        admm_basis: str,
+        admm_mode: str,
+        admm_rounds: int,
+        admm_rho: float = 0.08,
+        k_overlay: int | None = 4,
+        over_relax: float = 1.2,
+    ) -> None:
+        self.admm_basis = admm_basis
+        self.admm_mode = admm_mode
+        self.admm_rounds = int(admm_rounds)
+        self.admm_rho = float(admm_rho)
+        self.k_overlay = k_overlay
+        self.over_relax = float(over_relax)
+        self.warm_state: dict = {}
+        self.step_byte_stats: list[dict[str, int]] = []
+
+    def compute(
+        self,
+        *,
+        p_ant: np.ndarray,
+        z_axes: np.ndarray,
+        hops: np.ndarray,
+        parent: np.ndarray,
+        adj_lossy: np.ndarray,
+        target_uv: tuple[float, float],
+        jammers_est: list[tuple[float, float]],
+        cfg: SimConfig,
+        rng_comms: np.random.Generator | None = None,
+        idx_alive: np.ndarray | None = None,
+    ) -> BeamformerOutput:
+        _ = parent
+        eff_cfg = dataclasses.replace(
+            cfg,
+            admm_basis=self.admm_basis,  # type: ignore[arg-type]
+            admm_mode=self.admm_mode,    # type: ignore[arg-type]
+            admm_rounds=self.admm_rounds,
+            admm_rho=self.admm_rho,
+        )
+        stats_d: dict[str, int] = {}
+        use_warm = self.admm_mode == "warm_precond_dual_admm_f32"
+        out = solve_consensus_admm_mvdr(
+            p_ant=p_ant,
+            z_axes=z_axes,
+            hops=hops,
+            adj_lossy=adj_lossy,
+            target_uv=target_uv,
+            jammers_est=jammers_est,
+            cfg=eff_cfg,
+            rng_comms=rng_comms,
+            k_overlay=self.k_overlay,
+            idx_alive=idx_alive,
+            warm_state=self.warm_state if use_warm else None,
+            over_relax=self.over_relax,
+            byte_stats=stats_d,
+        )
+        self.step_byte_stats.append(stats_d)
+        return out
+
+
+_COMPRESSED_BF_PRESETS: dict[str, dict] = {
+    "push_sum_taylor6_f64": dict(
+        admm_basis="taylor6",
+        admm_mode="push_sum_gossip",
+        admm_rounds=40,
+        admm_rho=0.0714,
+        k_overlay=None,
+        over_relax=1.0,
+    ),
+    "push_sum_lowrank_d2_f32": dict(
+        admm_basis="taylor2_fitc",
+        admm_mode="push_sum_gossip_f32",
+        admm_rounds=15,
+        admm_rho=0.0714,
+        k_overlay=4,
+        over_relax=1.0,
+    ),
+    "push_sum_nystrom_r4_f32": dict(
+        admm_basis="nystrom4_fitc",
+        admm_mode="push_sum_gossip_f32",
+        admm_rounds=15,
+        admm_rho=0.0714,
+        k_overlay=4,
+        over_relax=1.0,
+    ),
+    "warm_precond_dual_admm_d2_f32": dict(
+        admm_basis="taylor2_fitc",
+        admm_mode="warm_precond_dual_admm_f32",
+        admm_rounds=10,
+        admm_rho=0.08,
+        k_overlay=4,
+        over_relax=1.2,
+    ),
+    "warm_precond_dual_admm_r4_f32": dict(
+        admm_basis="nystrom4_fitc",
+        admm_mode="warm_precond_dual_admm_f32",
+        admm_rounds=8,
+        admm_rho=0.08,
+        k_overlay=4,
+        over_relax=1.2,
+    ),
+}
+
+
 def _resolve_method(
     method: str,
     cfg: SimConfig,
@@ -369,6 +482,9 @@ def _resolve_method(
         "proposed_dual_admm_issf",
     ):
         return controller or _ProposedISSfController(), beamformer or _ProposedADMMBeamformer()
+
+    if method in _COMPRESSED_BF_PRESETS:
+        return controller or _ProposedISSfController(), beamformer or _CompressedADMMBeamformer(**_COMPRESSED_BF_PRESETS[method])
 
     # Lazy import from baselines.controllers so src/ remains independent
     from baselines.controllers import get_baseline  # type: ignore[import-not-found]
@@ -584,17 +700,31 @@ def run_rollout(
         phase_err = np.exp(1j * phi_clk)
 
         # Beamformer step
-        bf_out = bf_obj.compute(
-            p_ant=p_ant_est,
-            z_axes=z_axes_a,
-            hops=hops_a,
-            parent=parent_a,
-            adj_lossy=adj_lossy,
-            target_uv=target_uv,
-            jammers_est=jam_est,
-            cfg=cfg,
-            rng_comms=None,
-        )
+        if isinstance(bf_obj, _CompressedADMMBeamformer):
+            bf_out = bf_obj.compute(
+                p_ant=p_ant_est,
+                z_axes=z_axes_a,
+                hops=hops_a,
+                parent=parent_a,
+                adj_lossy=adj_lossy,
+                target_uv=target_uv,
+                jammers_est=jam_est,
+                cfg=cfg,
+                rng_comms=None,
+                idx_alive=idx_a,
+            )
+        else:
+            bf_out = bf_obj.compute(
+                p_ant=p_ant_est,
+                z_axes=z_axes_a,
+                hops=hops_a,
+                parent=parent_a,
+                adj_lossy=adj_lossy,
+                target_uv=target_uv,
+                jammers_est=jam_est,
+                cfg=cfg,
+                rng_comms=None,
+            )
         bytes_list.append(bf_out.bytes_exchanged)
         bf_ms_list.append(bf_out.bf_time_ms)
 

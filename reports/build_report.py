@@ -23,6 +23,7 @@ from typing import Any
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 METRICS_PATH = ROOT / "results" / "metrics.json"
 SPOTCHECKS_PATH = ROOT / "results" / "spotchecks.json"
+FOLLOWUP_PATH = ROOT / "results" / "followup_ablations.json"
 OUTPUT_PATH = ROOT / "reports" / "distributed_admm_issf_report.html"
 
 sys.path.insert(0, "/gemini/report-theme")
@@ -143,7 +144,11 @@ def get_pytest_badge() -> str:
         return "Falsification cache: unavailable"
 
 
-def extract_payload(metrics: dict[str, Any], spotchecks: dict[str, Any]) -> dict[str, Any]:
+def extract_payload(
+    metrics: dict[str, Any],
+    spotchecks: dict[str, Any],
+    followup: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Build a compact, faithful JSON payload strictly sourced from metrics.json and spotchecks.json."""
     regimes_out: dict[str, Any] = {}
     for rk, rv in metrics["regimes"].items():
@@ -353,6 +358,7 @@ def extract_payload(metrics: dict[str, Any], spotchecks: dict[str, Any]) -> dict
             "pareto_msg": pareto_msg,
             "spotchecks": cases_out,
             "spotcheck_order": list(spotchecks["cases"].keys()),
+            "followup": followup,
         },
         4,
     )
@@ -485,9 +491,137 @@ def build_ablation_rows(metrics: dict[str, Any]) -> str:
     return "\n".join(rows)
 
 
-def build_html(metrics: dict[str, Any], spotchecks: dict[str, Any]) -> str:
+ABLA_ARM_META = {
+    "NonISSf_NoProx": "Paper #2 (no prox)",
+    "NonISSf_PlusProx": "Paper #2 + r_prox",
+    "ISSf_NoProx": "ISSf-QP (no prox)",
+    "ISSf_PlusProx": "ISSf-QP + r_prox",
+    "LocalFlock_NonISSf_NoProx": "LocalFlock + P2 (no prox)",
+    "LocalFlock_NonISSf_PlusProx": "LocalFlock + P2 + r_prox",
+}
+
+ABLB_METHOD_META = {
+    "push_sum_taylor6_f64": "Push-Sum taylor6 f64 (R=84, K=40)",
+    "push_sum_lowrank_d2_f32": "Push-Sum taylor2-FITC f32 (R=18, K=15)",
+    "push_sum_nystrom_r4_f32": "Push-Sum nystrom4-FITC f32 (R=12, K=15)",
+    "warm_precond_dual_admm_d2_f32": "Warm Dual-ADMM taylor2-FITC f32 (R=18, K=10)",
+    "warm_precond_dual_admm_r4_f32": "Warm Dual-ADMM nystrom4-FITC f32 (R=12, K=8)",
+    "CentralizedOracleMVDR": "Centralized Oracle MVDR (ref)",
+    "LocalDiagonalBeamformer": "Local 1-Hop MVDR (ref)",
+}
+
+
+def build_followup_a_rows(followup: dict[str, Any]) -> str:
+    reg_d = followup["ablation_a_safety_isolation"]["regimes"]
+    rows: list[str] = []
+    arm_order = list(ABLA_ARM_META.keys())
+    for rk in ("R2_bursty_wind_downwash", "R3_extreme_blackout_attrition"):
+        short = REGIME_META[rk]["short"]
+        for idx, ak in enumerate(arm_order):
+            v = reg_d[rk][ak]
+            cls = "row-proposed" if ak == "ISSf_PlusProx" else ("group-start" if idx == 0 else "")
+            if idx == 0 and ak != "ISSf_PlusProx":
+                cls = "group-start"
+            reg_cell = (
+                f'<td rowspan="{len(arm_order)}" class="regime-cell"><strong>{escape(short)}</strong>'
+                f'<div class="cell-sub">n = 30 paired</div></td>'
+                if idx == 0
+                else ""
+            )
+            role = "ctrl" if ak.startswith("LocalFlock_") else "2x2"
+            euc_cls = "badge-ok" if v["safe_euclid_count"] >= 29 else ("badge-warn" if v["safe_euclid_count"] >= 22 else "badge-err")
+            ell_cls = "badge-ok" if v["safe_ellip_count"] >= 29 else ("badge-warn" if v["safe_ellip_count"] >= 22 else "badge-err")
+            rows.append(
+                f'<tr class="{cls}">'
+                f"{reg_cell}"
+                f'<td class="method-cell">{escape(ABLA_ARM_META[ak])} <span class="prov-tag">{role}</span></td>'
+                f'<td class="num"><span class="pill {euc_cls}">{v["safe_euclid_count"]}/30 ({v["safe_euclid_pct"]:.0f}%)</span>'
+                f'<div class="cell-sub">[{v["safe_euclid_cp95_pct"][0]:.0f}, {v["safe_euclid_cp95_pct"][1]:.0f}]%</div></td>'
+                f'<td class="num"><span class="pill {ell_cls}">{v["safe_ellip_count"]}/30 ({v["safe_ellip_pct"]:.0f}%)</span>'
+                f'<div class="cell-sub">[{v["safe_ellip_cp95_pct"][0]:.0f}, {v["safe_ellip_cp95_pct"][1]:.0f}]%</div></td>'
+                f'<td class="num">{v["d_min_euclid_min"]:.3f} / {v["d_min_euclid_p05"]:.3f}</td>'
+                f'<td class="num">{v["qp_infeasible_mean"]:.1f}</td>'
+                f'<td class="num">{v["prox_activations_mean"]:,.0f}</td>'
+                f'<td class="num">{v["sinr_db_mean"]:+.2f} &plusmn; {v["sinr_db_std"]:.2f}</td>'
+                f'<td class="num">{v["rotor_energy_kj_mean"]:.2f}</td>'
+                "</tr>"
+            )
+    return "\n".join(rows)
+
+
+def build_followup_a_mcnemar_rows(followup: dict[str, Any]) -> str:
+    mc = followup["ablation_a_safety_isolation"]["mcnemar_tests"]
+    keys = [
+        ("R2", "ISSf_PlusProx_vs_NonISSf_NoProx", "Full vs Paper #2"),
+        ("R2", "ISSf_NoProx_vs_NonISSf_NoProx", "ISSf only vs Paper #2"),
+        ("R2", "NonISSf_PlusProx_vs_NonISSf_NoProx", "r_prox only vs Paper #2"),
+        ("R2", "ISSf_PlusProx_vs_ISSf_NoProx", "Full vs ISSf only"),
+        ("R3", "ISSf_PlusProx_vs_NonISSf_NoProx", "Full vs Paper #2"),
+        ("R3", "ISSf_NoProx_vs_NonISSf_NoProx", "ISSf only vs Paper #2"),
+        ("R3", "NonISSf_PlusProx_vs_NonISSf_NoProx", "r_prox only vs Paper #2"),
+        ("R3", "ISSf_PlusProx_vs_ISSf_NoProx", "Full vs ISSf only"),
+    ]
+    rows: list[str] = []
+    for reg, suffix, label in keys:
+        me = mc[f"{reg}_euclid_{suffix}"]
+        ml = mc[f"{reg}_ellip_{suffix}"]
+        pe_cls = "badge-ok" if me["p_holm"] < 0.05 else "badge-muted"
+        pl_cls = "badge-ok" if ml["p_holm"] < 0.05 else "badge-muted"
+        rows.append(
+            "<tr>"
+            f'<td><strong>{reg}</strong></td>'
+            f'<td>{escape(label)}</td>'
+            f'<td class="num">{ml["a_safe_b_fail"]} / {ml["a_fail_b_safe"]}</td>'
+            f'<td class="num">{fmt_p(ml["p_value"])}</td>'
+            f'<td class="num"><span class="pill {pl_cls}">{fmt_p(ml["p_holm"])}</span></td>'
+            f'<td class="num">{me["a_safe_b_fail"]} / {me["a_fail_b_safe"]}</td>'
+            f'<td class="num">{fmt_p(me["p_value"])}</td>'
+            f'<td class="num"><span class="pill {pe_cls}">{fmt_p(me["p_holm"])}</span></td>'
+            "</tr>"
+        )
+    return "\n".join(rows)
+
+
+def build_followup_b_rows(followup: dict[str, Any]) -> str:
+    reg_d = followup["ablation_b_bandwidth_compression"]["regimes"]
+    prof = followup["ablation_b_bandwidth_compression"]["serial_profile_r2"]
+    r1 = reg_d["R1_nominal_connected"]
+    r2 = reg_d["R2_bursty_wind_downwash"]
+    r3 = reg_d["R3_extreme_blackout_attrition"]
+    rows: list[str] = []
+    for mk, mlabel in ABLB_METHOD_META.items():
+        v1, v2, v3 = r1[mk], r2[mk], r3[mk]
+        pr = prof[mk]
+        cls = "row-proposed" if mk in ("warm_precond_dual_admm_d2_f32", "warm_precond_dual_admm_r4_f32") else ""
+        uni_cls = "badge-ok" if v2["under_100kb_unicast"] else ("badge-warn" if v2["unicast_edge_bytes_per_step"] < 2e6 else "badge-err")
+        bc_cls = "badge-ok" if v2["under_100kb_broadcast"] else ("badge-warn" if v2["wireless_1hop_broadcast_bytes_per_step"] < 5e5 else "badge-err")
+        comp = f'{v2["compression_ratio_vs_taylor6_unicast"]:,.0f}&times;' if mk != "push_sum_taylor6_f64" else "1&times;"
+        rk_str = f'{v2["rank_tot"]} / {v2["rounds_run"]}' if v2["rank_tot"] > 0 else f'&mdash; / {v2["rounds_run"]}'
+        bpm_str = f'{v2["bytes_per_msg"]:,} B' if v2["bytes_per_msg"] > 0 else "&mdash;"
+        rows.append(
+            f'<tr class="{cls}">'
+            f'<td class="method-cell">{escape(mlabel)}</td>'
+            f'<td class="num">{rk_str}</td>'
+            f'<td class="num">{bpm_str}</td>'
+            f'<td class="num"><span class="pill {uni_cls}">{fmt_bytes_human(v2["unicast_edge_bytes_per_step"])}</span></td>'
+            f'<td class="num"><span class="pill {bc_cls}">{fmt_bytes_human(v2["wireless_1hop_broadcast_bytes_per_step"])}</span></td>'
+            f'<td class="num">{comp}</td>'
+            f'<td class="num">{v1["sinr_db_mean"]:+.2f} <div class="cell-sub">({v1["sinr_delta_vs_local1hop_db"]:+.2f})</div></td>'
+            f'<td class="num">{v2["sinr_db_mean"]:+.2f} <div class="cell-sub">({v2["sinr_delta_vs_local1hop_db"]:+.2f})</div></td>'
+            f'<td class="num">{v3["sinr_db_mean"]:+.2f} <div class="cell-sub">({v3["sinr_delta_vs_local1hop_db"]:+.2f})</div></td>'
+            f'<td class="num">{pr["bf_ms_mean"]:.2f} / {pr["wall_ms_per_step_mean"]:.2f}</td>'
+            "</tr>"
+        )
+    return "\n".join(rows)
+
+
+def build_html(
+    metrics: dict[str, Any],
+    spotchecks: dict[str, Any],
+    followup: dict[str, Any] | None = None,
+) -> str:
     prov = metrics["provenance"]
-    payload = extract_payload(metrics, spotchecks)
+    payload = extract_payload(metrics, spotchecks, followup)
     payload_json = json.dumps(payload, allow_nan=False, separators=(",", ":")).replace("</", "<\\/")
 
     r1_prop = metrics["regimes"]["R1_nominal_connected"]["methods"]["proposed_admm_issf"]
@@ -529,6 +663,9 @@ def build_html(metrics: dict[str, Any], spotchecks: dict[str, Any]) -> str:
     stats_rows = build_stats_rows(metrics)
     profiler_rows = build_profiler_rows(metrics)
     ablation_rows = build_ablation_rows(metrics)
+    followup_a_rows = build_followup_a_rows(followup) if followup else ""
+    followup_a_mc_rows = build_followup_a_mcnemar_rows(followup) if followup else ""
+    followup_b_rows = build_followup_b_rows(followup) if followup else ""
 
     return f"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
@@ -1229,6 +1366,123 @@ def build_html(metrics: dict[str, Any], spotchecks: dict[str, Any]) -> str:
     </div>
   </section>
 
+  <!-- Figure 6: Follow-Up Ablation A — 2x2 Safety Mechanism Isolation -->
+  <section class="card" id="sec-fig6">
+    <h2>Figure 6 &mdash; Two-by-Two Safety Mechanism Isolation (Follow-Up Ablation A)</h2>
+    <p class="prose">
+      This factorial sweep separates the barrier filter from the short-range proximity sensor on paired bursty and blackout seeds. All arms share the identical centralized beamformer, and two matched-nominal controls check whether smoother velocity damping drives part of the gain. Toggle metrics below to compare safety rates, tail clearance, and quadratic-program infeasibility.
+    </p>
+    <div class="controls-bar">
+      <div class="ctrl-group">
+        <span class="ctrl-label">Metric:</span>
+        <button class="seg-btn active" data-fig6="ellip" onclick="setFig6Metric('ellip', this)">Ellipsoidal Safety (%)</button>
+        <button class="seg-btn" data-fig6="euclid" onclick="setFig6Metric('euclid', this)">Euclidean Safety (%)</button>
+        <button class="seg-btn" data-fig6="dmin" onclick="setFig6Metric('dmin', this)">d_euc p05 (m)</button>
+        <button class="seg-btn" data-fig6="qpinf" onclick="setFig6Metric('qpinf', this)">QP Infeas Count</button>
+      </div>
+      <div class="ctrl-group">
+        <button id="fig6CtrlBtn" class="seg-btn active" onclick="toggleFig6Controls(this)">Show Matched-Nominal Controls</button>
+      </div>
+    </div>
+    <div id="fig6" class="plot-wrap" style="min-height:390px;"></div>
+    <div class="callout">
+      <strong>Key Finding:</strong> Under bursty drops, the barrier filter with age inflation alone achieves full Euclidean safety with zero proximity triggers. Under extreme blackouts, both mechanisms contribute together to cut breaches and maintain wider minimum clearance. Matched-nominal controls show that velocity damping lifts baseline safety while the barrier filter removes most infeasible steps.
+    </div>
+    <h3>Two-by-Two Safety Isolation Summary (n = 30 Paired Seeds, Identical Beamformer)</h3>
+    <div class="table-wrap">
+      <table style="min-width:860px;">
+        <thead>
+          <tr>
+            <th>Regime</th>
+            <th>Arm</th>
+            <th class="num">Euclid Safe (CP95)</th>
+            <th class="num">Ellip Safe (CP95)</th>
+            <th class="num">d<sub>euc</sub> min / p05</th>
+            <th class="num">QP Infeas</th>
+            <th class="num">Prox Calls</th>
+            <th class="num">SINR (dB)</th>
+            <th class="num">Energy (kJ)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {followup_a_rows}
+        </tbody>
+      </table>
+    </div>
+    <h3>Exact Paired McNemar Contrasts (24-Test Global Holm-Bonferroni)</h3>
+    <div class="table-wrap">
+      <table style="min-width:740px;">
+        <thead>
+          <tr>
+            <th>Regime</th>
+            <th>Contrast</th>
+            <th class="num">Ellip (+/&minus;)</th>
+            <th class="num">Ellip p<sub>raw</sub></th>
+            <th class="num">Ellip p<sub>holm</sub></th>
+            <th class="num">Euclid (+/&minus;)</th>
+            <th class="num">Euclid p<sub>raw</sub></th>
+            <th class="num">Euclid p<sub>holm</sub></th>
+          </tr>
+        </thead>
+        <tbody>
+          {followup_a_mc_rows}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Figure 7: Follow-Up Ablation B — <100 KB/step Distributed Beamforming Compression -->
+  <section class="card" id="sec-fig7">
+    <h2>Figure 7 &mdash; Sub-100 KB/step Distributed Beamforming Compression (Follow-Up Ablation B)</h2>
+    <p class="prose">
+      All compressed beamformers run on bit-identical drone flights and report both unicast edge traffic and wireless broadcast traffic, including normalization overhead. Low-rank diagonal-corrected bases shrink per-step gossip by orders of magnitude while beating the local one-hop baseline. Under heavy asymmetric blackouts, unidirectional push-sum remains far stronger than symmetric dual updates restricted to bidirectional links.
+    </p>
+    <div class="controls-bar">
+      <div class="ctrl-group">
+        <label class="ctrl-label" for="fig7Regime">Regime:</label>
+        <select id="fig7Regime" class="ctrl-select" onchange="renderFig7()">
+          <option value="R1_nominal_connected">R1 Nominal Connected (24 UAVs)</option>
+          <option value="R2_bursty_wind_downwash" selected>R2 Bursty Wind + Attrition</option>
+          <option value="R3_extreme_blackout_attrition">R3 Extreme Directed Blackout</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <span class="ctrl-label">Byte metric:</span>
+        <button class="seg-btn active" data-b7="unicast" onclick="setFig7ByteMode('unicast', this)">Unicast Edge Bytes/step</button>
+        <button class="seg-btn" data-b7="broadcast" onclick="setFig7ByteMode('broadcast', this)">1-Hop Broadcast Bytes/step</button>
+      </div>
+    </div>
+    <div class="two-col">
+      <div id="fig7a" class="plot-wrap" style="min-height:380px;"></div>
+      <div id="fig7b" class="plot-wrap" style="min-height:380px;"></div>
+    </div>
+    <div class="callout warn">
+      <strong>Stability &amp; Honesty Note:</strong> Initial tests with aggressive over-relaxation caused parallel-Jacobi resonance on a nominal seed. Lowering over-relaxation eliminated that instability across every regime. Under extreme directed packet drops, symmetric dual updates lose over half of links when requiring bidirectional acknowledgments, leaving unidirectional push-sum as the preferred choice.
+    </div>
+    <h3>Compression Pareto Table (n = 30 Paired Seeds, Bit-Identical Flight Trajectories, Serial R2 Timing)</h3>
+    <div class="table-wrap">
+      <table style="min-width:940px;">
+        <thead>
+          <tr>
+            <th>Beamformer</th>
+            <th class="num">R / K</th>
+            <th class="num">Bytes/msg</th>
+            <th class="num">R2 Unicast</th>
+            <th class="num">R2 Broadcast</th>
+            <th class="num">vs taylor6</th>
+            <th class="num">R1 SINR (&Delta;loc)</th>
+            <th class="num">R2 SINR (&Delta;loc)</th>
+            <th class="num">R3 SINR (&Delta;loc)</th>
+            <th class="num">R2 BF / Wall ms</th>
+          </tr>
+        </thead>
+        <tbody>
+          {followup_b_rows}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <!-- Honest Synthesis & Peer-Review Disclosed Limitations -->
   <section class="card">
     <h2>Scientific Synthesis &amp; Honest Failure Modes</h2>
@@ -1267,9 +1521,9 @@ def build_html(metrics: dict[str, Any], spotchecks: dict[str, Any]) -> str:
         </p>
       </div>
       <div class="finding-box">
-        <h4>6. Proximity Fallback Confound</h4>
+        <h4>6. Proximity Fallback Isolation (Completed)</h4>
         <p>
-          The proposed controller bundles margin inflation, packet-age tracking, and a zero-latency onboard proximity sensor. Because proximity triggers activate on several neighbor pairs per agent-step, the RF age tube is rarely stressed alone. Separate sensor-off and margin-off ablations are needed to isolate each mechanism.
+          Figure six separates the barrier filter from the zero-latency proximity sensor with matched-nominal controls. Under bursty drops, the barrier filter and age tube alone achieve full Euclidean safety with zero proximity calls. Under extreme blackouts, both mechanisms work together to reduce breaches and preserve clearance.
         </p>
       </div>
       <div class="finding-box">
@@ -1279,9 +1533,9 @@ def build_html(metrics: dict[str, Any], spotchecks: dict[str, Any]) -> str:
         </p>
       </div>
       <div class="finding-box">
-        <h4>8. Unconfounded Local Baseline &amp; CPU Headroom</h4>
+        <h4>8. Unconfounded Local Baseline &amp; Compression Headroom</h4>
         <p>
-          Fixing the hop-count argument in the local one-hop baseline produced bit-identical flights, separations, and infeasible counts relative to the proposed method. Single-threaded CPU time remains comfortably below the fifty-millisecond control interval, leaving compute headroom once radio traffic is compressed via dual vector updates.
+          The local one-hop baseline shares bit-identical flights and separations with the proposed method. Single-threaded compute stays comfortably below the control interval. Figure seven shows low-rank diagonal-corrected updates cut bursty-regime unicast traffic below one hundred kilobytes per step while beating the local baseline.
         </p>
       </div>
     </div>
@@ -1313,6 +1567,9 @@ let sepMode = 'both';
 let fig3Method = 'proposed_admm_issf';
 let fig4Method = 'proposed_admm_issf';
 let paretoMode = 'msg';
+let fig6Metric = 'ellip';
+let fig6ShowCtrl = true;
+let fig7ByteMode = 'unicast';
 
 const PLOT_CFG = {{ responsive: true, displaylogo: false }};
 
@@ -1938,12 +2195,204 @@ function renderFig5() {{
   Plotly.react('fig5b', tracesB, layoutB, PLOT_CFG);
 }}
 
+function setFig6Metric(metric, btn) {{
+  fig6Metric = metric;
+  document.querySelectorAll('[data-fig6]').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderFig6();
+}}
+
+function toggleFig6Controls(btn) {{
+  fig6ShowCtrl = !fig6ShowCtrl;
+  btn.classList.toggle('active', fig6ShowCtrl);
+  btn.textContent = fig6ShowCtrl ? 'Show Matched-Nominal Controls' : 'Matched-Nominal Controls Hidden';
+  renderFig6();
+}}
+
+function renderFig6() {{
+  const fu = REPORT_DATA.followup;
+  if (!fu || !document.getElementById('fig6')) return;
+  const th = T();
+  const regD = fu.ablation_a_safety_isolation.regimes;
+  const regKeys = ['R2_bursty_wind_downwash', 'R3_extreme_blackout_attrition'];
+  const regLabels = ['R2 Bursty Wind (20% drops)', 'R3 Extreme Blackout (35% directed)'];
+  const arms = [
+    ['NonISSf_NoProx', 'Paper #2 (no prox)'],
+    ['NonISSf_PlusProx', 'Paper #2 + r_prox'],
+    ['ISSf_NoProx', 'ISSf-QP (no prox)'],
+    ['ISSf_PlusProx', 'ISSf-QP + r_prox'],
+  ];
+  if (fig6ShowCtrl) {{
+    arms.push(['LocalFlock_NonISSf_NoProx', 'Ctrl: LocalFlock + P2 (no prox)']);
+    arms.push(['LocalFlock_NonISSf_PlusProx', 'Ctrl: LocalFlock + P2 + r_prox']);
+  }}
+  const traces = arms.map(([ak, alabel], idx) => {{
+    const yVals = [];
+    const ePlus = [];
+    const eMinus = [];
+    regKeys.forEach(rk => {{
+      const v = regD[rk][ak];
+      if (fig6Metric === 'ellip') {{
+        yVals.push(v.safe_ellip_pct);
+        ePlus.push(v.safe_ellip_cp95_pct[1] - v.safe_ellip_pct);
+        eMinus.push(v.safe_ellip_pct - v.safe_ellip_cp95_pct[0]);
+      }} else if (fig6Metric === 'euclid') {{
+        yVals.push(v.safe_euclid_pct);
+        ePlus.push(v.safe_euclid_cp95_pct[1] - v.safe_euclid_pct);
+        eMinus.push(v.safe_euclid_pct - v.safe_euclid_cp95_pct[0]);
+      }} else if (fig6Metric === 'dmin') {{
+        yVals.push(v.d_min_euclid_p05);
+      }} else {{
+        yVals.push(v.qp_infeasible_mean);
+      }}
+    }});
+    const t = {{
+      type: 'bar',
+      name: alabel,
+      x: regLabels,
+      y: yVals,
+      marker: {{ color: th.series[idx % th.series.length], line: {{ color: th.border_strong, width: 0.8 }} }},
+      hovertemplate: `<b>${{alabel}}</b><br>%{{x}}: %{{y:.2f}}<extra></extra>`
+    }};
+    if (fig6Metric === 'ellip' || fig6Metric === 'euclid') {{
+      t.error_y = {{ type: 'data', symmetric: false, array: ePlus, arrayminus: eMinus, color: th.ink_secondary, thickness: 1.3, width: 4 }};
+    }}
+    return t;
+  }});
+  const yTitle = {{
+    ellip: 'Ellipsoidal Safety Rate (%) & CP95',
+    euclid: 'Euclidean Safety Rate (%) & CP95',
+    dmin: '5th-Percentile Min Euclidean Sep. (m)',
+    qpinf: 'Mean QP Infeasible Agent-Steps / Rollout',
+  }}[fig6Metric];
+  const shapes = [];
+  if (fig6Metric === 'dmin') {{
+    shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1.5, y1: 1.5, line: {{ color: '#F06A50', width: 1.6, dash: 'dash' }} }});
+  }}
+  Plotly.react('fig6', traces, baseLayout({{
+    barmode: 'group',
+    bargap: 0.22,
+    bargroupgap: 0.08,
+    margin: {{ t: 44, r: 22, b: 92, l: 64 }},
+    title: {{ text: `2x2 Safety Isolation — ${{yTitle}}`, font: {{ size: 14, color: th.ink }}, x: 0.01 }},
+    yaxis: {{ title: yTitle, gridcolor: th.plot_grid, zerolinecolor: th.border_strong, linecolor: th.border_strong, tickfont: {{ color: th.ink_muted }}, titlefont: {{ color: th.ink_secondary }}, range: (fig6Metric === 'ellip' || fig6Metric === 'euclid') ? [0, 108] : undefined }},
+    shapes,
+    legend: {{ orientation: 'h', y: -0.22, x: 0, bgcolor: 'rgba(0,0,0,0)', font: {{ color: th.ink_secondary, size: 11 }} }}
+  }}), PLOT_CFG);
+}}
+
+function setFig7ByteMode(mode, btn) {{
+  fig7ByteMode = mode;
+  document.querySelectorAll('[data-b7]').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderFig7();
+}}
+
+function renderFig7() {{
+  const fu = REPORT_DATA.followup;
+  if (!fu || !document.getElementById('fig7a')) return;
+  const th = T();
+  const reg = document.getElementById('fig7Regime').value;
+  const regD = fu.ablation_b_bandwidth_compression.regimes[reg];
+  const prof = fu.ablation_b_bandwidth_compression.serial_profile_r2;
+  const meta = [
+    ['push_sum_taylor6_f64', 'taylor6 f64 (R=84, K=40)', 'bottom left'],
+    ['push_sum_lowrank_d2_f32', 'taylor2-FITC f32 (R=18, K=15)', 'top center'],
+    ['push_sum_nystrom_r4_f32', 'nys4-FITC f32 (R=12, K=15)', 'bottom center'],
+    ['warm_precond_dual_admm_d2_f32', 'Warm ADMM d2 f32 (R=18, K=10)', 'top left'],
+    ['warm_precond_dual_admm_r4_f32', 'Warm ADMM r4 f32 (R=12, K=8)', 'bottom right'],
+    ['CentralizedOracleMVDR', 'Oracle MVDR (ref)', 'top right'],
+    ['LocalDiagonalBeamformer', 'Local 1-Hop (ref)', 'bottom right'],
+  ];
+  const byteField = fig7ByteMode === 'unicast' ? 'unicast_edge_bytes_per_step' : 'wireless_1hop_broadcast_bytes_per_step';
+  const byteTitle = fig7ByteMode === 'unicast' ? 'Unicast Edge Bytes/step (log scale)' : '1-Hop Broadcast Bytes/step (log scale)';
+
+  const trA = meta.map(([mk, label, tpos], idx) => {{
+    const v = regD[mk];
+    const isRef = mk === 'CentralizedOracleMVDR' || mk === 'LocalDiagonalBeamformer';
+    return {{
+      type: 'scatter',
+      mode: 'markers+text',
+      name: label,
+      x: [v[byteField]],
+      y: [v.sinr_db_mean],
+      text: [label],
+      textposition: tpos,
+      textfont: {{ size: 10, color: th.ink_secondary }},
+      marker: {{
+        size: isRef ? 11 : 14,
+        symbol: isRef ? 'diamond' : 'circle',
+        color: th.series[idx % th.series.length],
+        line: {{ color: th.ink, width: 1.0 }}
+      }},
+      hovertemplate: `<b>${{label}}</b><br>${{byteTitle}}: %{{x:,.0f}} B<br>SINR: %{{y:.2f}} dB<br>&Delta; vs Local 1-Hop: ${{v.sinr_delta_vs_local1hop_db >= 0 ? '+' : ''}}${{v.sinr_delta_vs_local1hop_db.toFixed(2)}} dB<extra></extra>`
+    }};
+  }});
+  const orcY = regD['CentralizedOracleMVDR'].sinr_db_mean;
+  const locY = regD['LocalDiagonalBeamformer'].sinr_db_mean;
+  Plotly.react('fig7a', trA, baseLayout({{
+    title: {{ text: `(a) Pareto: ${{fig7ByteMode === 'unicast' ? 'Unicast' : 'Broadcast'}} Bytes/step vs SINR`, font: {{ size: 13.5, color: th.ink }}, x: 0.01 }},
+    margin: {{ t: 44, r: 22, b: 68, l: 60 }},
+    xaxis: {{ title: byteTitle, type: 'log', gridcolor: th.plot_grid, zerolinecolor: th.border_strong, linecolor: th.border_strong, tickfont: {{ color: th.ink_muted }}, titlefont: {{ color: th.ink_secondary }} }},
+    yaxis: {{ title: 'Post-Attrition Mean SINR (dB)', gridcolor: th.plot_grid, zerolinecolor: th.border_strong, linecolor: th.border_strong, tickfont: {{ color: th.ink_muted }}, titlefont: {{ color: th.ink_secondary }} }},
+    shapes: [
+      {{ type: 'line', xref: 'x', yref: 'paper', x0: 100000, x1: 100000, y0: 0, y1: 1, line: {{ color: '#2EC492', width: 1.8, dash: 'dash' }} }},
+      {{ type: 'line', xref: 'paper', yref: 'y', x0: 0, x1: 1, y0: orcY, y1: orcY, line: {{ color: '#2EC492', width: 1.0, dash: 'dot' }} }},
+      {{ type: 'line', xref: 'paper', yref: 'y', x0: 0, x1: 1, y0: locY, y1: locY, line: {{ color: '#E8B339', width: 1.0, dash: 'dot' }} }},
+    ],
+    annotations: [
+      {{ xref: 'x', yref: 'paper', x: Math.log10(100000), y: 0.99, text: '100 KB/step target', showarrow: false, xanchor: 'right', xshift: -6, font: {{ color: '#2EC492', size: 10 }} }},
+      {{ xref: 'paper', yref: 'y', x: 0.99, y: orcY, yshift: 9, text: 'Oracle MVDR', showarrow: false, xanchor: 'right', font: {{ color: '#2EC492', size: 9.5 }} }},
+      {{ xref: 'paper', yref: 'y', x: 0.99, y: locY, yshift: -10, text: 'Local 1-Hop', showarrow: false, xanchor: 'right', font: {{ color: '#E8B339', size: 9.5 }} }},
+    ],
+    showlegend: false
+  }}), PLOT_CFG);
+
+  const trB = meta.map(([mk, label, tpos], idx) => {{
+    const v = fu.ablation_b_bandwidth_compression.regimes['R2_bursty_wind_downwash'][mk];
+    const p = prof[mk];
+    const isRef = mk === 'CentralizedOracleMVDR' || mk === 'LocalDiagonalBeamformer';
+    return {{
+      type: 'scatter',
+      mode: 'markers+text',
+      name: label,
+      x: [v[byteField]],
+      y: [p.bf_ms_mean],
+      text: [label],
+      textposition: tpos,
+      textfont: {{ size: 10, color: th.ink_secondary }},
+      marker: {{
+        size: isRef ? 11 : 14,
+        symbol: isRef ? 'diamond' : 'circle',
+        color: th.series[idx % th.series.length],
+        line: {{ color: th.ink, width: 1.0 }}
+      }},
+      hovertemplate: `<b>${{label}}</b><br>R2 ${{byteTitle}}: %{{x:,.0f}} B<br>Serial BF CPU: %{{y:.2f}} ms<br>Total Wall: ${{p.wall_ms_per_step_mean.toFixed(2)}} ms<extra></extra>`
+    }};
+  }});
+  Plotly.react('fig7b', trB, baseLayout({{
+    title: {{ text: '(b) R2 Compression vs Serial Beamformer CPU Time', font: {{ size: 13.5, color: th.ink }}, x: 0.01 }},
+    margin: {{ t: 44, r: 22, b: 68, l: 60 }},
+    xaxis: {{ title: `R2 ${{byteTitle}}`, type: 'log', gridcolor: th.plot_grid, zerolinecolor: th.border_strong, linecolor: th.border_strong, tickfont: {{ color: th.ink_muted }}, titlefont: {{ color: th.ink_secondary }} }},
+    yaxis: {{ title: 'Serial R2 Beamformer CPU (ms/step)', range: [0, 22], gridcolor: th.plot_grid, zerolinecolor: th.border_strong, linecolor: th.border_strong, tickfont: {{ color: th.ink_muted }}, titlefont: {{ color: th.ink_secondary }} }},
+    shapes: [
+      {{ type: 'line', xref: 'x', yref: 'paper', x0: 100000, x1: 100000, y0: 0, y1: 1, line: {{ color: '#2EC492', width: 1.8, dash: 'dash' }} }},
+    ],
+    annotations: [
+      {{ xref: 'x', yref: 'paper', x: Math.log10(100000), y: 0.99, text: '100 KB/step target', showarrow: false, xanchor: 'right', xshift: -6, font: {{ color: '#2EC492', size: 10 }} }},
+    ],
+    showlegend: false
+  }}), PLOT_CFG);
+}}
+
 function renderAll() {{
   renderFig1();
   renderFig2();
   renderFig3();
   renderFig4();
   renderFig5();
+  renderFig6();
+  renderFig7();
 }}
 
 window.addEventListener('DOMContentLoaded', renderAll);
@@ -1956,7 +2405,8 @@ window.addEventListener('DOMContentLoaded', renderAll);
 def main() -> None:
     metrics = json.loads(METRICS_PATH.read_text(encoding="utf-8"))
     spotchecks = json.loads(SPOTCHECKS_PATH.read_text(encoding="utf-8"))
-    html = build_html(metrics, spotchecks)
+    followup = json.loads(FOLLOWUP_PATH.read_text(encoding="utf-8")) if FOLLOWUP_PATH.exists() else None
+    html = build_html(metrics, spotchecks, followup)
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT_PATH.write_text(html, encoding="utf-8")
     print(f"Wrote {OUTPUT_PATH} ({OUTPUT_PATH.stat().st_size:,} bytes)")

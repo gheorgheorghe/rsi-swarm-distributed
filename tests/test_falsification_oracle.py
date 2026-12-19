@@ -44,8 +44,13 @@ from src.comm_channel import (
     update_gilbert_elliott,
 )
 from src.issf_hocbf_qp import solve_issf_hocbf_qp_agent
-from src.admm_beamformer import solve_consensus_admm_mvdr
-from src.runner import make_regime_config, run_rollout
+from src.admm_beamformer import build_local_cmt_factors, solve_consensus_admm_mvdr
+from src.runner import (
+    _COMPRESSED_BF_PRESETS,
+    _CompressedADMMBeamformer,
+    make_regime_config,
+    run_rollout,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -971,3 +976,106 @@ class TestF7StabilityAndNoNaNStress:
             assert np.all(np.isfinite(st.pos_alive))
             assert np.all(np.isfinite(st.pos_ant_alive))
             assert st.max_quat_norm_err < 1e-10
+
+
+# ---------------------------------------------------------------------------
+# F8: Follow-Up Ablations (2x2 Safety Isolation & <100 KB/step Compression)
+# ---------------------------------------------------------------------------
+
+
+class TestF8FollowUpAblations:
+    def test_f8_safety_isolation_arms_distinct_and_honest(self):
+        """Verify 2x2 safety isolation arms toggle r_prox cleanly and match proposed flight stack."""
+        seed = 12002
+        reg = "R2_bursty_wind_downwash"
+        r_p2_no = run_rollout("NonISSf_NoProx", reg, seed)
+        r_p2_pr = run_rollout("NonISSf_PlusProx", reg, seed)
+        r_is_no = run_rollout("ISSf_NoProx", reg, seed)
+        r_is_pr = run_rollout("ISSf_PlusProx", reg, seed)
+        r_prop = run_rollout("proposed_admm_issf", reg, seed)
+
+        assert r_p2_no.prox_activations_total == 0
+        assert r_is_no.prox_activations_total == 0
+        assert r_p2_pr.prox_activations_total > 0
+        assert r_is_pr.prox_activations_total > 0
+
+        for r in (r_p2_no, r_p2_pr, r_is_no, r_is_pr):
+            assert math.isfinite(r.sinr_post_mean_db)
+            assert math.isfinite(r.min_euclid_m)
+            assert math.isfinite(r.min_ellip_m)
+            assert r.max_quat_norm_err < 1e-10
+
+        # ISSf_PlusProx must share the bit-identical flight stack with proposed_admm_issf
+        assert r_is_pr.min_euclid_m == r_prop.min_euclid_m
+        assert r_is_pr.min_ellip_m == r_prop.min_ellip_m
+        assert r_is_pr.rotor_energy_kj == r_prop.rotor_energy_kj
+        assert r_is_pr.qp_infeasible_total == r_prop.qp_infeasible_total
+        assert r_is_pr.prox_activations_total == r_prop.prox_activations_total
+
+    def test_f8_fitc_lowrank_preserves_exact_diagonal_and_shift_invariance(self):
+        """Verify row-local FITC correction restores exact R_ii and stays 7.07 m shift-invariant."""
+        _, p_ant, z_axes, _, hops, _, target_uv, jammers_uv, base_cfg = _make_static_connected_scenario(seed=41)
+        _, R_ref, _, _ = _ref_dense_mvdr_cmt(p_ant, z_axes, hops, target_uv, jammers_uv, base_cfg)
+        diag_ref = np.real(np.diag(R_ref))
+
+        shift = np.array([5.0, 5.0, 0.0], dtype=np.float64)
+        p_shifted = p_ant + shift[None, :]
+
+        for basis, expected_rank in (("taylor2_fitc", 18), ("nystrom4_fitc", 12)):
+            cfg = dataclasses.replace(base_cfg, admm_basis=basis)  # type: ignore[arg-type]
+            U, d_diag, _ = build_local_cmt_factors(p_ant, hops, jammers_uv, cfg)
+            U_s, d_diag_s, _ = build_local_cmt_factors(p_shifted, hops, jammers_uv, cfg)
+            assert U.shape[1] == expected_rank
+            diag_got = d_diag + np.sum(np.abs(U) ** 2, axis=1)
+            assert np.allclose(diag_got, diag_ref, rtol=1e-10, atol=1e-10), (
+                f"{basis} failed exact diagonal preservation: max err={np.max(np.abs(diag_got - diag_ref)):.3e}"
+            )
+            assert np.allclose(d_diag, d_diag_s, rtol=1e-10, atol=1e-10)
+            assert np.allclose(np.abs(U), np.abs(U_s), rtol=1e-10, atol=1e-10)
+
+    def test_f8_warm_precond_dual_admm_under_100kb_and_beats_local1hop(self):
+        """Verify <100 KB/step under BOTH unicast and broadcast, zero-NaN on R1-R3, and beats Local 1-Hop."""
+        for reg in ("R1_nominal_connected", "R2_bursty_wind_downwash", "R3_extreme_blackout_attrition"):
+            bf_r4 = _CompressedADMMBeamformer(**_COMPRESSED_BF_PRESETS["warm_precond_dual_admm_r4_f32"])
+            r_r4 = run_rollout("warm_precond_dual_admm_r4_f32", reg, 12000, beamformer=bf_r4)
+            uni_r4 = float(np.mean([d["unicast_bytes"] for d in bf_r4.step_byte_stats]))
+            bc_r4 = float(np.mean([d["broadcast_bytes"] for d in bf_r4.step_byte_stats]))
+            assert math.isfinite(r_r4.sinr_post_mean_db)
+            assert uni_r4 >= bc_r4 > 0.0
+            assert uni_r4 < 100_000.0, f"r4_f32 exceeded 100 KB/step unicast on {reg}: {uni_r4:.1f} B"
+            assert bc_r4 < 100_000.0, f"r4_f32 exceeded 100 KB/step broadcast on {reg}: {bc_r4:.1f} B"
+
+        # Regression: seed 12005 previously resonated to 2.3e20 at over_relax=1.8; must stay bounded at 1.2
+        bf_s5 = _CompressedADMMBeamformer(**_COMPRESSED_BF_PRESETS["warm_precond_dual_admm_r4_f32"])
+        r_s5 = run_rollout("warm_precond_dual_admm_r4_f32", "R1_nominal_connected", 12005, beamformer=bf_s5, keep_telemetry=True)
+        max_res_s5 = max(t.consensus_residual for t in r_s5.telemetry[20:])
+        assert max_res_s5 < 1.0, f"warm_precond_dual_admm_r4_f32 resonated on R1 seed 12005: res={max_res_s5:.2e}"
+        assert r_s5.sinr_post_mean_db > -6.5, f"Unexpectedly poor R1 seed 12005 SINR: {r_s5.sinr_post_mean_db:.2f} dB"
+
+        bf_d2 = _CompressedADMMBeamformer(**_COMPRESSED_BF_PRESETS["warm_precond_dual_admm_d2_f32"])
+        r_d2 = run_rollout("warm_precond_dual_admm_d2_f32", "R2_bursty_wind_downwash", 12000, beamformer=bf_d2)
+        r_loc = run_rollout("LocalDiagonalBeamformer", "R2_bursty_wind_downwash", 12000)
+        uni_d2 = float(np.mean([d["unicast_bytes"] for d in bf_d2.step_byte_stats]))
+        bc_d2 = float(np.mean([d["broadcast_bytes"] for d in bf_d2.step_byte_stats]))
+        assert uni_d2 < 100_000.0, f"d2_f32 exceeded 100 KB/step unicast on R2: {uni_d2:.1f} B"
+        assert bc_d2 < 100_000.0, f"d2_f32 exceeded 100 KB/step broadcast on R2: {bc_d2:.1f} B"
+        # Bit-identical flight trajectory
+        assert r_d2.min_euclid_m == r_loc.min_euclid_m
+        assert r_d2.rotor_energy_kj == r_loc.rotor_energy_kj
+        assert r_d2.sinr_post_mean_db > r_loc.sinr_post_mean_db, (
+            f"d2_f32 ({r_d2.sinr_post_mean_db:.2f} dB) failed to beat Local 1-Hop ({r_loc.sinr_post_mean_db:.2f} dB)"
+        )
+
+    def test_f8_compressed_push_sum_f32_wire_bytes_and_r3_stability(self):
+        """Verify exact wire payload bytes and stability under R3 directed Gilbert-Elliott drops."""
+        for key, expected_bpm in (
+            ("push_sum_lowrank_d2_f32", (18 * 19 // 2 + 18) * 8 + 8),
+            ("push_sum_nystrom_r4_f32", (12 * 13 // 2 + 12) * 8 + 8),
+        ):
+            bf = _CompressedADMMBeamformer(**_COMPRESSED_BF_PRESETS[key])
+            r = run_rollout(key, "R3_extreme_blackout_attrition", 12000, beamformer=bf)
+            assert math.isfinite(r.sinr_post_mean_db)
+            assert bf.step_byte_stats[0]["bytes_per_msg"] == expected_bpm
+            uni = float(np.mean([d["unicast_bytes"] for d in bf.step_byte_stats]))
+            bc = float(np.mean([d["broadcast_bytes"] for d in bf.step_byte_stats]))
+            assert uni >= bc > 0.0

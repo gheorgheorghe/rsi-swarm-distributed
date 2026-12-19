@@ -62,6 +62,12 @@ BASELINE_KEYS: tuple[str, ...] = (
     "Paper2NonISSfHOCBF",
     "StaticMatchedFilter",
     "LocalDiagonalBeamformer",
+    "NonISSf_NoProx",
+    "NonISSf_PlusProx",
+    "ISSf_NoProx",
+    "ISSf_PlusProx",
+    "LocalFlock_NonISSf_NoProx",
+    "LocalFlock_NonISSf_PlusProx",
 )
 
 # Paper #2 inherited safety constants for faithful Paper2NonISSfHOCBF reproduction
@@ -1488,11 +1494,173 @@ class LocalDiagonalBeamformer:
     __call__ = compute_weights
 
 
+class NonISSfPlusProxController:
+    """Ablation arm: Paper #2 4-pass non-ISSf barrier + zero-latency r_prox=4.0 m fallback.
+
+    Isolates the onboard proximity sensor without delta_issf(w_max) or quadratic delta_age.
+    Supports nominal="paper2_d4" (default, matches Paper2NonISSfHOCBF) or "local_flock"
+    (matched-nominal diagnostic control).
+    """
+
+    def __init__(self, nominal: Literal["paper2_d4", "local_flock"] = "paper2_d4", use_prox: bool = True) -> None:
+        self.nominal: Literal["paper2_d4", "local_flock"] = nominal
+        self.use_prox = bool(use_prox)
+        if nominal == "paper2_d4":
+            self.name = "NonISSf_PlusProx" if use_prox else "NonISSf_NoProx"
+        else:
+            self.name = "LocalFlock_NonISSf_PlusProx" if use_prox else "LocalFlock_NonISSf_NoProx"
+
+    def compute(
+        self,
+        *,
+        step: int,
+        state: SwarmState6DOF,
+        idx_alive: np.ndarray,
+        pos_init: np.ndarray,
+        hops: np.ndarray,
+        local_cache: list[dict[int, tuple[np.ndarray, np.ndarray, int, int]]],
+        prox_neighbors: list[list[tuple[np.ndarray, np.ndarray]]],
+        cfg: SimConfig,
+    ) -> ControllerOutput:
+        t0 = time.perf_counter()
+        pos_a = state.pos[idx_alive]
+        vel_a = state.vel[idx_alive]
+        pos_init_a = pos_init[idx_alive]
+        n_a = pos_a.shape[0]
+        a_cmd = np.zeros((n_a, 3), dtype=np.float64)
+        qp_feasible = np.ones(n_a, dtype=bool)
+        max_deficit = 0.0
+        prox_total = 0
+
+        for li, ui in enumerate(idx_alive):
+            ui_i = int(ui)
+            cache_i = local_cache[ui_i]
+            if self.use_prox:
+                safety_pkts, coh_pkts = _merge_cache_and_prox(step, cache_i, prox_neighbors[li], cfg)
+                nbr_safe = [(p_j, v_j, 0 if is_prox else age) for (p_j, v_j, age, is_prox) in safety_pkts]
+                prox_total += sum(1 for (_, _, _, is_prox) in safety_pkts if is_prox)
+                nbr_coh_p2 = [
+                    (p_j, v_j, max(1, int(step) - int(last_s)), int(hop_j))
+                    for (p_j, v_j, last_s, hop_j) in cache_i.values()
+                    if (int(step) - int(last_s)) <= cfg.cohesion_cache_ttl_steps
+                ]
+            else:
+                nbr_safe = []
+                nbr_coh_p2 = []
+                coh_pkts = []
+                for p_j, v_j, last_s, hop_j in cache_i.values():
+                    age = max(1, int(step) - int(last_s))
+                    if age <= cfg.safety_cache_ttl_steps:
+                        nbr_safe.append((p_j, v_j, age))
+                    if age <= cfg.cohesion_cache_ttl_steps:
+                        nbr_coh_p2.append((p_j, v_j, age, int(hop_j)))
+                        coh_pkts.append((p_j, v_j, int(hop_j)))
+
+            if self.nominal == "paper2_d4":
+                a_nom = paper2_d4_nominal(
+                    p_i=pos_a[li],
+                    v_i=vel_a[li],
+                    z_init_i=float(pos_init_a[li, 2]),
+                    u_id=ui_i,
+                    hop_i=int(hops[li]),
+                    nbrs_cohesion=nbr_coh_p2,
+                    cfg=cfg,
+                )
+            else:
+                a_nom = _fallback_local_flock_nominal(
+                    pos_a[li], vel_a[li], float(pos_init_a[li, 2]), coh_pkts, cfg
+                )
+
+            a_safe, feas_i, def_i = paper2_non_issf_filter(
+                p_i=pos_a[li],
+                v_i=vel_a[li],
+                a_nom_i=a_nom,
+                nbr_safety=nbr_safe,
+                cfg=cfg,
+                use_paper2_linear_age=False,
+            )
+            a_cmd[li] = a_safe
+            qp_feasible[li] = feas_i
+            if def_i > max_deficit:
+                max_deficit = def_i
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return ControllerOutput(
+            a_cmd=a_cmd,
+            qp_feasible=qp_feasible,
+            qp_infeasible_count=int(np.sum(~qp_feasible)),
+            max_slack=float(max_deficit),
+            prox_active_count=int(prox_total),
+            ctrl_time_ms=elapsed_ms,
+        )
+
+
+class ISSfNoProxController:
+    """Ablation arm: Local Flock + ISSf-inspired HOCBF-QP WITHOUT r_prox proximity fallback.
+
+    Isolates the pure ISSf-HOCBF-QP + packet-age uncertainty tube + timeout split.
+    """
+
+    name = "ISSf_NoProx"
+
+    def compute(
+        self,
+        *,
+        step: int,
+        state: SwarmState6DOF,
+        idx_alive: np.ndarray,
+        pos_init: np.ndarray,
+        hops: np.ndarray,
+        local_cache: list[dict[int, tuple[np.ndarray, np.ndarray, int, int]]],
+        prox_neighbors: list[list[tuple[np.ndarray, np.ndarray]]],
+        cfg: SimConfig,
+    ) -> ControllerOutput:
+        del hops, prox_neighbors  # strictly disable onboard r_prox fallback
+        t0 = time.perf_counter()
+        n_a = idx_alive.size
+        a_cmd = np.zeros((n_a, 3), dtype=np.float64)
+        qp_feasible = np.ones(n_a, dtype=bool)
+        max_slack = 0.0
+
+        for li, ui in enumerate(idx_alive):
+            ui_i = int(ui)
+            cache_i = local_cache[ui_i]
+            coh = [
+                (pn, vn, int(hn))
+                for (pn, vn, last_s, hn) in cache_i.values()
+                if (int(step) - int(last_s)) <= cfg.cohesion_cache_ttl_steps
+            ]
+            a_nom = _fallback_local_flock_nominal(
+                state.pos[ui_i], state.vel[ui_i], float(pos_init[ui_i, 2]), coh, cfg
+            )
+            nbr_packets = [
+                (pj_rf, vj_rf, max(1, int(step) - int(last_s)), False)
+                for (pj_rf, vj_rf, last_s, _) in cache_i.values()
+            ]
+            a_i, feas_i, slk_i, _prox_i = _apply_issf_safety_or_clip(
+                state.pos[ui_i], state.vel[ui_i], a_nom, nbr_packets, cfg
+            )
+            a_cmd[li] = a_i
+            qp_feasible[li] = feas_i
+            if slk_i > max_slack:
+                max_slack = slk_i
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return ControllerOutput(
+            a_cmd=a_cmd,
+            qp_feasible=qp_feasible,
+            qp_infeasible_count=int(np.sum(~qp_feasible)),
+            max_slack=float(max_slack),
+            prox_active_count=0,
+            ctrl_time_ms=elapsed_ms,
+        )
+
+
 def get_baseline(
     method_key: str,
     cfg: SimConfig | None = None,
 ) -> tuple[Any, Any]:
-    """Unified factory returning `(controller, beamformer)` for any of the 4 baselines."""
+    """Unified factory returning `(controller, beamformer)` for any of the baselines or ablation arms."""
     _ = cfg  # reserved for config-specific overrides
     if method_key == "CentralizedOracleMVDR":
         return CentralizedOracleMVDRController(), CentralizedOracleMVDRBeamformer()
@@ -1502,6 +1670,18 @@ def get_baseline(
         return StaticMatchedFilterController(use_safety_filter=True), StaticMatchedFilterBeamformer()
     if method_key == "LocalDiagonalBeamformer":
         return LocalDiagonalController(), LocalDiagonalBeamformer(mode="local_1hop_subarray")
+    if method_key == "NonISSf_NoProx":
+        return Paper2NonISSfHOCBFController(use_paper2_linear_age=False), RuzeExactCMTBeamformer()
+    if method_key == "NonISSf_PlusProx":
+        return NonISSfPlusProxController(nominal="paper2_d4", use_prox=True), RuzeExactCMTBeamformer()
+    if method_key == "ISSf_NoProx":
+        return ISSfNoProxController(), RuzeExactCMTBeamformer()
+    if method_key == "ISSf_PlusProx":
+        return LocalDiagonalController(), RuzeExactCMTBeamformer()
+    if method_key == "LocalFlock_NonISSf_NoProx":
+        return NonISSfPlusProxController(nominal="local_flock", use_prox=False), RuzeExactCMTBeamformer()
+    if method_key == "LocalFlock_NonISSf_PlusProx":
+        return NonISSfPlusProxController(nominal="local_flock", use_prox=True), RuzeExactCMTBeamformer()
     raise ValueError(
         f"Unknown baseline method_key={method_key!r}. Expected one of {BASELINE_KEYS}."
     )
