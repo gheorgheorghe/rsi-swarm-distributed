@@ -1,0 +1,382 @@
+\documentclass[journal]{IEEEtran}
+
+\usepackage{amsmath,amssymb,amsfonts,amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{cite}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+
+\begin{document}
+
+\title{Sub-100 KB/Step Distributed Adaptive Beamforming and ISSf-Inspired Barrier Control for 6-DOF UAV Phased-Array Swarms Under Bursty Links and Rotor Downwash}
+
+\author{Gheorghe~V.~Schreiber%
+\thanks{G.~V.~Schreiber is an independent researcher. Code, simulation receipts, and reproduction scripts accompany this manuscript in the open project repository.}}
+
+\markboth{IEEE Transactions on Robotics --- Preprint Manuscript}{Schreiber: Distributed Beamforming and ISSf-Inspired Control for 6-DOF UAV Swarms}
+
+\maketitle
+
+\begin{abstract}
+Coherent phased-array drone swarms face two open bottlenecks identified in our prior work: central assembly of global covariance matrices and a persistent bursty-link collision tail under wind and packet loss. This paper replaces central fusion with low-rank distributed beamforming and replaces lossy barrier passes with an input-to-state-safety-inspired (ISSf-inspired) higher-order control barrier quadratic program (HOCBF-QP) paired with an onboard proximity fallback. We evaluate the full stack inside a rigid-body six-degree-of-freedom (6-DOF) quaternion quadrotor plant with momentum-theory rotor downwash, antenna lever-arm tilt, spatially correlated gusts, and Gilbert--Elliott bursty links. Across paired rollouts under four operating regimes, full-rank Push-Sum beats local one-hop beamforming strongly and improves ellipsoidal safety over the prior non-ISSf baseline while honestly logging residual breaches under relaxed practical margins. Matched-nominal decomposition reveals that most of the raw safety gain over Paper~\#2 stems from replacing the nominal flocking law rather than barrier margins alone, while ISSf-inspired constraints cut QP infeasibility severalfold and reduce rotor energy. Finally, combining sync-root-shifted low-rank features, local diagonal correction, float32 quantization, and warm skew-symmetric duals compresses unicast traffic by nearly four orders of magnitude versus full-rank gossip into a sub-100 KB/step budget at a modest SINR cost. When a single-hop fusion node is available, the centralized oracle still dominates on both payload and SINR; decentralized consensus instead targets resilience against fusion-node loss, with unidirectional Push-Sum outperforming acknowledged dual consensus under severe directed blackouts.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Multi-UAV systems, distributed beamforming, control barrier functions, input-to-state safety, consensus ADMM, Push-Sum gossip, quadrotor downwash, bursty wireless links.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\label{sec:intro}
+
+Autonomous micro-aerial vehicle (UAV) swarms can synthesize large, agile microwave apertures without carrying heavy monolithic antennas. Our prior companion manuscripts addressed two prerequisites for such arrays. Paper~\#1 developed certificate-gated recursive self-improvement with independent falsification ratchets across coupled physics domains~\cite{schreiber2026_rsi}. Paper~\#2 analyzed near-field Fresnel defocus, lowest-common-ancestor clock phase correlation, and decentralized flocking for attrition-resilient three-dimensional phased-array swarms~\cite{schreiber2026_swarm_tap}. That study also exposed two structural limitations that motivate the present robotics and control contribution.
+
+First, every beamformer in Paper~\#2 gathered full state vectors at a central node to assemble and invert the global covariance matrix. That bottleneck introduces a single point of failure under quadrant attrition. It motivates distributed alternatives from signal estimation~\cite{bertrand2010_danse}, consensus optimization~\cite{boyd2011_admm}, and directed gossip~\cite{kempe2003_pushsum}. Second, under correlated gusts and bursty Gilbert--Elliott packet drops~\cite{gilbert1960_burst}, the non-ISSf alternating barrier controller in Paper~\#2 exhibited a six-to-sixteen-percent collision tail across moving swarms~\cite{schreiber2026_swarm_tap}. Existing multirobot barrier certificates~\cite{wang2017_cbf_tro} and ellipsoidal downwash planners~\cite{honig2018_downwash_tro} establish strong geometric baselines, yet point-mass array studies rarely couple rotational attitude lag, ventral antenna lever-arm shift, and downwash wakes with adaptive RF beamforming.
+
+This manuscript integrates both subsystems inside a rigid-body 6-DOF simulation framework and audits key failure modes, bandwidth costs, and experimental confounds. Rather than claiming unblemished certification, we separate theoretical invariance hypotheses from practical relaxed parameters and quantify where both safety control and distributed radio consensus succeed or break down.
+
+The concrete contributions of this paper are fourfold:
+\begin{enumerate}
+\item \textbf{6-DOF Coupled Electromechanical Plant.} We couple scalar-first Hamilton quaternion dynamics and geometric attitude tracking~\cite{lee2010_so3} with Leishman momentum-theory rotor downwash wakes~\cite{leishman2006_heli}, a ventral patch-antenna lever arm, exponential spatial wind correlation, and clock-tree jitter.
+\item \textbf{Nominal-Law, Barrier, and Proximity Decomposition.} We formulate an ISSf-inspired HOCBF-QP~\cite{ames2017_cbf,xiao2019_hocbf,kolathaya2019_issf} with an explicit packet-age tube and short-range proximity fallback, and run a controlled decomposition with matched-nominal flocking controls to separate nominal damping, barrier margins, and proximity sensing.
+\item \textbf{Sub-100 KB/Step Distributed Beamforming.} Starting from exact row-local covariance-matrix-taper (CMT) factorizations~\cite{guerci1999_cmt,ruze1966_tolerance,capon1969_mvdr}, we compare Push-Sum sufficient-statistic gossip~\cite{kempe2003_pushsum,nedic2015_directed} against preconditioned warm-started dual consensus ADMM~\cite{boyd2011_admm,shi2014_admm_linear,ghadimi2015_optimal_admm} augmented with sync-root re-centering, local diagonal preservation~\cite{snelson2006_fitc}, and single-precision wire quantization.
+\item \textbf{Independent Falsification and Honest Envelopes.} We validate all subsystems against thirty-two automated analytical invariants, disclose every residual safety breach and global coordination helper, separate processor time from unmodeled wireless airtime, and report both unicast edge-sum and one-hop broadcast payloads alongside centralized baselines.
+\end{enumerate}
+
+The remainder of the paper proceeds as follows. Section~\ref{sec:plant} defines the 6-DOF quadrotor, downwash, channel, and RF array model. Section~\ref{sec:control} presents the ISSf-inspired HOCBF-QP filter, an idealized invariance theorem with proof sketch, and all margin relaxations. Section~\ref{sec:beamforming} derives the distributed beamforming algorithms and compression pipeline. Section~\ref{sec:results} reports paired benchmark evaluations, safety and bandwidth ablations, radiation patterns, and verification tests. Section~\ref{sec:discussion} interprets deployment limits, and Section~\ref{sec:conclusion} concludes.
+
+\section{Coupled 6-DOF Swarm, Channel, and RF Plant}
+\label{sec:plant}
+
+\subsection{Rigid-Body Quaternion Dynamics and Attitude Tracking}
+Each surviving UAV tracks its position $\mathbf{p}_i$, velocity $\mathbf{v}_i$, unit Hamilton quaternion $\mathbf{q}_i$, and body angular rate $\boldsymbol{\omega}_i$. All four state blocks live in standard Euclidean or rotation-group spaces. Rotational kinematics evolve under diagonal inertia $\mathbf{J}$ and are integrated over five sub-steps per control step via the exact exponential map with re-normalization. This preserves unit quaternion norm near machine precision across every rollout.
+
+Given a commanded translational acceleration $\mathbf{u}_i$ bounded by $\|\mathbf{u}_i\|_2 \le a_{\max}$, we construct the desired thrust vector and desired rotation matrix with zero yaw target. Following Lee, Leok, and McClamroch~\cite{lee2010_so3}, a geometric $SO(3)$ torque law drives the body frame toward the desired thrust axis with clamped roll, pitch, and yaw torques. The resulting translational dynamics are
+\begin{equation}
+\dot{\mathbf{v}}_i = \frac{T_i}{m}\mathbf{R}(\mathbf{q}_i)\mathbf{e}_3 - g\mathbf{e}_3 - c_d\mathbf{v}_i + \mathbf{w}_i(t) + \mathbf{f}_{\mathrm{dw},i},
+\label{eq:trans_dyn}
+\end{equation}
+where $T_i$ is clamped rotor thrust, $c_d$ is linear drag, $\mathbf{w}_i(t)$ is correlated wind acceleration, and $\mathbf{f}_{\mathrm{dw},i}$ is aerodynamic downwash. Instantaneous electrical power sums momentum-theory rotor power and mechanical torque power.
+
+\subsection{Ventral Lever Arm and Leishman Downwash Wake}
+Each drone mounts its L-band patch antenna beneath its center of mass at body offset $\mathbf{r}_{\mathrm{ant}} = [0,\,0,\,-0.06]^T$~m. World-frame antenna coordinates follow $\mathbf{p}_{\mathrm{ant},i} = \mathbf{p}_i + \mathbf{R}(\mathbf{q}_i)\mathbf{r}_{\mathrm{ant}}$, coupling vehicle tilt directly into carrier phase and element boresight $\hat{\mathbf{z}}_i = \mathbf{R}(\mathbf{q}_i)\mathbf{e}_3$. At $1.5$~GHz, a modest roll tilt shifts the phase center by centimeters and rotates the carrier phase by tens of degrees if uncompensated.
+
+Vertical proximity introduces anisotropic aerodynamic hazard, analogous to ellipsoidal separation planning in quadrotor teams~\cite{honig2018_downwash_tro}. We enforce an ellipsoidal exclusion boundary through a diagonal scaling matrix $\mathbf{S}$ whose vertical entry equals $d_{xy}/d_z$, requiring scaled separation $d_{ij}^{\mathrm{el}} = \|\mathbf{S}(\mathbf{p}_i - \mathbf{p}_j)\|_2 \ge d_{xy}$. Physically, when one vehicle flies downstream along another rotor thrust axis, a Leishman momentum-theory wake~\cite{leishman2006_heli} induces downward drag and outward radial shear decaying axially and radially with Gaussian wake spreading. Table~\ref{tab:params} consolidates the frozen simulation constants inherited from Paper~\#2~\cite{schreiber2026_swarm_tap} alongside the rigid-body terms.
+
+\begin{table}[t]
+\centering
+\caption{Physical, Control, and RF Constants Used Across Regimes}
+\label{tab:params}
+\begin{tabular}{@{}llc@{}}
+\toprule
+Parameter & Symbol & Value \\
+\midrule
+Carrier frequency / wavelength & $f_0 / \lambda$ & $1.5$~GHz / $0.200$~m \\
+Initial swarm / attrition & $N / N_{\mathrm{drop}}$ & $24$ / $8$ (step $30$) \\
+Horizon / control step & $T / \Delta t$ & $6.0$~s ($120$) / $0.05$~s \\
+Target range / SNR & $R_{\mathrm{tgt}} / \mathrm{SNR}_0$ & $80.0$~m / $+10$~dB \\
+Weaving jammers / INR & $M / \mathrm{INR}_0$ & $3$ / $+30$~dB each \\
+Vehicle mass / max accel. & $m / a_{\max}$ & $1.8$~kg / $6.0$~m/s$^2$ \\
+Disk area / figure of merit & $A_{\mathrm{disk}} / \eta_{\mathrm{FM}}$ & $0.203$~m$^2$ / $0.72$ \\
+Hover power (momentum theory) & $P_{\mathrm{hover}}$ & $146.13$~W/UAV \\
+Horizontal / vertical semi-axes & $d_{xy} / d_z$ & $1.50$~m / $2.60$~m \\
+Comms / proximity range & $r_{\mathrm{comm}} / r_{\mathrm{prox}}$ & $4.50$~m / $4.00$~m \\
+Spatial wind corr. length & $L_c$ & $12.0$~m \\
+Sync jitter (root / hop) & $\sigma_{\mathrm{base}} / \sigma_{\mathrm{hop}}$ & $2.5^\circ$ / $3.5^\circ$ RMS \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Bursty Channel, Spatial Wind, and Clock-Sync Tree}
+Inter-UAV wireless links follow a two-state Gilbert--Elliott Markov chain~\cite{gilbert1960_burst} gated by communication range $r_{\mathrm{comm}}$. Symmetric outages govern bidirectional links, while directed mode samples transmit and receive directions independently. Packets incur a one-step delivery delay plus Gaussian position and velocity noise, backed by separate safety and cohesion retention caches.
+
+Correlated wind accelerations evolve via an Ornstein--Uhlenbeck process driven by the exact Cholesky factor of an exponential spatial covariance kernel with correlation length $L_c$. Over the active lossy graph, a breadth-first spanning tree rooted near the swarm centroid propagates timing jitter. Following Paper~\#2~\cite{schreiber2026_swarm_tap}, each connected node computes a strictly local marginal Ruze coherence factor $c_i$ from its own hop depth, while disconnected nodes receive zero weight.
+
+\section{ISSf-Inspired HOCBF-QP Safety Filter}
+\label{sec:control}
+
+\subsection{Relative-Degree-2 Barrier and Margin Formulation}
+For each cached neighbor $j$ with packet age $\tau_{ij}$, the controller predicts neighbor state with constant velocity and constructs an inflated safe radius:
+\begin{equation}
+r_{\mathrm{safe,eff}} = d_{xy} + \delta_{\mathrm{age}}(\tau_{ij}) + \delta_{\mathrm{issf}}(w_{\max}) + \delta_{\mathrm{zoh}}(\Delta t).
+\label{eq:rsafe}
+\end{equation}
+Here $\delta_{\mathrm{age}}$ bounds drift during outages, $\delta_{\mathrm{issf}} = \kappa_w w_{\max}$ adds disturbance cushion, and $\delta_{\mathrm{zoh}}$ accounts for zero-order hold discretization. When an onboard short-range proximity sensor detects a neighbor inside $r_{\mathrm{prox}}$, relative range and velocity refresh immediately with small local noise and reset effective packet age to zero. If radio packets go silent past the cooperation timeout without proximity confirmation, the responsibility split shifts from cooperative half-braking to unilateral full avoidance.
+
+Defining scaled relative position $\tilde{\mathbf{r}}_{ij} = \mathbf{S}(\mathbf{p}_i - \hat{\mathbf{p}}_j)$, the quadratic ellipsoidal barrier is $h_{ij} = \|\tilde{\mathbf{r}}_{ij}\|_2^2 - r_{\mathrm{safe,eff}}^2$. Choosing positive class-$\mathcal{K}$ gains yields a linear half-space constraint $\mathbf{g}_{ij}^T \mathbf{u}_i \ge b_{ij}$ in acceleration space~\cite{xiao2019_hocbf,kolathaya2019_issf,wang2017_cbf_tro}. With gradient vector $\mathbf{g}_{ij} = 2\mathbf{S}^T\tilde{\mathbf{r}}_{ij}$, the barrier bound takes the form
+\begin{equation}
+b_{ij} = \eta_{ij}\!\left[-2\|\tilde{\mathbf{v}}_{ij}\|_2^2 + c_d \mathbf{g}_{ij}^T \Delta\mathbf{v}_{ij} - (\alpha_1 + \alpha_2)\dot{h}_{ij} - \alpha_1\alpha_2 h_{ij} + 2\|\tilde{\mathbf{r}}_{ij}\|_2 d_{\mathrm{worst}}^{\mathrm{el}}\right].
+\label{eq:hocbf_b}
+\end{equation}
+Combined with equivalent airspace boundary constraints and thrust norm limit $\|\mathbf{u}_i\|_2 \le a_{\max}$, each UAV solves a strictly convex minimum-norm quadratic program around its local flocking command~\cite{olfatisaber2006_flocking}. If multi-neighbor pinches render the hard set empty, the solver logs infeasibility and executes a prioritized elastic slack fallback.
+
+\begin{theorem}[Idealized Forward Invariance Envelope]
+Assume initial feasibility $h_{ij}(0) \ge 0$ and $\psi_{ij}(0) = \dot{h}_{ij}(0) + \alpha_1 h_{ij}(0) \ge 0$ for every pair, plus symmetric pairwise responsibility ($\eta_{ij} + \eta_{ji} \ge 1$) across neighbors. If the hard QP set remains nonempty, differential disturbances satisfy $\|\mathbf{S}(\mathbf{d}_i - \mathbf{d}_j)\|_2 \le d_{\mathrm{worst}}^{\mathrm{el}}$, position error satisfies $\|\mathbf{S}(\hat{\mathbf{p}}_j - \mathbf{p}_j)\|_2 \le \delta_{\mathrm{age}}$, and rotational tracking lag is negligible, then $h_{ij}(t) \ge 0$ for all $t \ge 0$.
+\label{thm:issf}
+\end{theorem}
+
+\begin{proof}
+Differentiating $\psi_{ij}$ and summing the pairwise half-space inequalities under $\eta_{ij} + \eta_{ji} \ge 1$ cancels opposing control accelerations against the worst-case disturbance term, yielding $\dot{\psi}_{ij} \ge -\alpha_2 \psi_{ij}$~\cite{xiao2019_hocbf}. By the comparison lemma, $\psi_{ij}(t) \ge \psi_{ij}(0)e^{-\alpha_2 t} \ge 0$, which implies $\dot{h}_{ij} \ge -\alpha_1 h_{ij}$ and hence $h_{ij}(t) \ge h_{ij}(0)e^{-\alpha_1 t} \ge 0$.
+\end{proof}
+
+\subsection{Explicit Disclosure of Relaxed Practical Margins}
+To avoid overstating formal certification, we emphasize that the deployed controller is \emph{ISSf-inspired} rather than formally certified. Five practical choices relax the strict hypotheses of Theorem~\ref{thm:issf}:
+\begin{itemize}
+\item \textbf{Correlation-scaled disturbance bound:} Rather than using a worst-case uncorrelated bound, the implementation scales differential wind by the spatial correlation factor $\sqrt{\max(1 - e^{-d/L_c},\, 0.04)}$ plus a reduced downwash margin ($0.40$~m/s$^2$).
+\item \textbf{Reduced ISSf inflation:} The disturbance radius gain uses $\kappa_w = 0.04$~s$^2$ rather than the conservative charter value ($0.10$~s$^2$), keeping narrow formation lanes navigable.
+\item \textbf{Bounded neighbor acceleration estimate:} Outside proximity range, the age tube assumes moderate neighbor acceleration ($a_{\mathrm{nbr,est}} = 1.0$~m/s$^2$) and half-amplitude wind drift, even though vehicles can command higher thrust.
+\item \textbf{Asymmetric age and reciprocity:} Under directed packet loss, one agent can hold stale age while its partner holds fresh age, temporarily breaking strict pairwise reciprocity.
+\item \textbf{Attitude lag and unbounded gusts:} The barrier treats translation as a double integrator despite finite attitude bandwidth, and Gaussian wind draws remain mathematically unbounded.
+\end{itemize}
+Consequently, rare separation breaches remain possible inside nominal envelopes and are reported explicitly throughout Section~\ref{sec:results}.
+
+\section{Low-Rank Distributed Adaptive Beamforming}
+\label{sec:beamforming}
+
+\subsection{Sync-Root-Shifted Local CMT Factorization}
+The centralized marginal-Ruze MVDR reference with covariance-matrix taper~\cite{guerci1999_cmt} solves $\min \mathbf{w}^H \mathbf{R}\mathbf{w}$ subject to $\mathbf{a}_s^H \mathbf{w} = 1$, where $\mathbf{R} = \mathbf{D} + \sum_{m=1}^M \mathrm{INR}_m (\mathbf{c}_m \mathbf{c}_m^H \odot \mathbf{T}_m)$. Each diagonal entry $d_i$ depends solely on local loading and local coherence $c_i$, while $\mathbf{T}_m$ is an isotropic Gaussian taper over projected antenna coordinates $(b_{x,m,i}, b_{y,m,i})$.
+
+Because $\mathbf{T}_m$ is shift-invariant, subtracting a shared broadcast origin $\mathbf{p}_{\mathrm{ref}}$—set to the sync-tree root antenna position—keeps pairwise kernel differences exact while preventing truncation growth under wind drift. Each UAV locally computes its feature row $\tilde{\mathbf{u}}_i \in \mathbb{C}^{R_{\mathrm{tot}}}$ without neighbor coordinates, yielding $\mathbf{R} = \mathbf{D} + \mathbf{U}\mathbf{U}^H$. We evaluate four local bases: degree-6 Taylor expansion, degree-2 Taylor with local diagonal correction, four-point Nystr\"om~\cite{williams2001_nystrom} with local diagonal correction, and pure Ruze features. Whenever a truncated basis leaves $\sum_p \Phi_{i,p}^2 < 1$, we add the missing residual strictly to the local diagonal entry $d_i$, analogous to the fully independent training conditional (FITC) correction in sparse Gaussian processes~\cite{snelson2006_fitc}. This preserves exact matrix diagonal variance at zero communication cost.
+
+\subsection{Push-Sum Sufficient-Statistic Gossip}
+Applying the Woodbury identity gives $\mathbf{R}^{-1}\mathbf{a}_s = \mathbf{D}^{-1}\mathbf{a}_s - \mathbf{D}^{-1}\mathbf{U}\mathbf{y}^\star$, where $\mathbf{y}^\star$ minimizes the strictly convex sum
+\begin{equation}
+\min_{\mathbf{y} \in \mathbb{C}^{R_{\mathrm{tot}}}} \sum_{i \in \mathcal{V}} \left[ \frac{1}{2 N_a}\|\mathbf{y}\|_2^2 + \frac{1}{2 d_i}\left|a_{s,i} - \tilde{\mathbf{u}}_i^H \mathbf{y}\right|^2 \right].
+\label{eq:woodbury_obj}
+\end{equation}
+Define local rank-1 sufficient statistics $\mathbf{S}_i = d_i^{-1}\tilde{\mathbf{u}}_i \tilde{\mathbf{u}}_i^H$ and $\mathbf{g}_i = d_i^{-1} a_{s,i} \tilde{\mathbf{u}}_i$. Averaging $(\mathbf{S}_i, \mathbf{g}_i)$ across neighbors completely eliminates conditioning dependence on the interference-to-noise ratio. Under asymmetric directed links, column-stochastic Push-Sum gossip~\cite{kempe2003_pushsum,nedic2015_directed} splits mass across active out-neighbors and tracks normalizing weight $\omega_i$, preserving exact averages without acknowledgments. Every node then solves the small local $R_{\mathrm{tot}} \times R_{\mathrm{tot}}$ system and normalizes unit target gain via a scalar gossip round.
+
+Full-rank degree-six Taylor expansion requires a large combined feature rank, inflating its Hermitian upper-triangular packet to tens of kilobytes per message in double precision. Switching to lower-degree Taylor or four-point Nystr\"om bases with local diagonal correction and single-precision wire quantization shrinks each broadcast packet sharply while retaining jammer nulling. Exact packet sizes appear in Table~\ref{tab:abl_b}.
+
+\subsection{Preconditioned Warm-Started Dual Consensus ADMM}
+To bring payloads beneath the sub-hundred-kilobyte budget, we solve~\eqref{eq:woodbury_obj} directly in the primal vector space via consensus ADMM~\cite{boyd2011_admm,shi2014_admm_linear}. Message size drops from quadratic to linear in the feature rank. Each UAV runs an exact rank-one Sherman--Morrison primal update with zero matrix inversion, exchanges only its quantized primal vector, and updates skew-symmetric edge-wise duals warm-started across consecutive steps.
+
+We use a sparse symmetric $k=4$ nearest-neighbor overlay and moderate over-relaxation ($\alpha_{\mathrm{or}} = 1.2$). Reducing $\alpha_{\mathrm{or}}$ from $1.8$ eliminated an unstable parallel-Jacobi resonance encountered on an early seed and kept consensus residuals bounded across all trials. Because skew-symmetric dual updates require mutual consistency, under directed packet loss the overlay keeps only mutually acknowledged links. That requirement sharply increases the effective drop rate when links are asymmetric, producing a distinct protocol trade-off analyzed in Section~\ref{sec:results}.
+
+\subsection{Disclosure of Global Coordination Helpers}
+Consistent with strict scientific accounting, we note three lightweight global helpers in the reference simulator. Connected-component labels seed one leader per isolated partition, and dual ADMM uses exact component size in its regularizer. Push-Sum likewise clips estimated node count $\hat{N}_i$ at the global connected count. Replacing these scalars with purely asynchronous distributed leader election and max-consensus counting remains straightforward engineering future work.
+
+\section{Experimental Evaluation}
+\label{sec:results}
+
+\subsection{Benchmark Protocol and Statistical Methodology}
+We evaluate five methods across four regimes using thirty fresh paired random seeds ($12000$--$12029$) with independent flight, RF, and communications RNG streams~\cite{schreiber2026_rsi}. Table~\ref{tab:regimes} summarizes the regimes. All baselines share identical 6-DOF dynamics, downwash, spatial wind, and clock jitter:
+\begin{itemize}
+\item \textbf{Proposed (\texttt{proposed\_admm\_issf}):} Local flocking with ISSf-inspired HOCBF-QP, proximity fallback, and full-rank Push-Sum Taylor-6 gossip (Chebyshev variant, $K=24$, in R1).
+\item \textbf{Centralized Oracle:} True global state with exact dense MVDR+CMT fusion and ISSf-inspired QP.
+\item \textbf{Paper~\#2 Baseline:} Prior four-pass non-ISSf lossy HOCBF without proximity fallback, paired with centralized MVDR+CMT~\cite{schreiber2026_swarm_tap}.
+\item \textbf{Local 1-Hop MVDR:} Matched flight stack using only immediate one-hop sub-array beamforming.
+\item \textbf{Static Matched Filter:} Position-hold template with zero jammer nulling and ISSf-inspired QP.
+\end{itemize}
+Following an earlier peer-review repair, Local 1-Hop MVDR uses identical hop-count cohesion tuples to the proposed stack, ensuring bit-identical flight trajectories for fair RF isolation. Primary safety comparisons apply exact two-sided McNemar tests with Holm--Bonferroni step-down correction~\cite{holm1979_stepdown} across the eight-test primary family; we also note sensitivity to wider twenty-four-test ablation families. SINR comparisons use paired Wilcoxon signed-rank tests. We explicitly label the \emph{Solver Gap} column as signed algorithmic difference relative to the trajectory-matched marginal-Ruze reference, not a global upper bound.
+
+\begin{table}[t]
+\centering
+\caption{Four Canonical Paired Benchmark Regimes ($n = 30$ Seeds Each)}
+\label{tab:regimes}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Regime & Drop $p$ & Dir. & Attr. & Special Stress \\
+\midrule
+R1 Nominal & $0.00$ & No & $0$ & Connected ($1.0$~m/s$^2$ wind) \\
+R2 Bursty & $0.20$ & No & $8$ & Downwash + $2.0$~m/s$^2$ wind \\
+R3 Directed & $0.35$ & Yes & $8$ & Asym. bursts + $2.2$~m/s$^2$ wind \\
+R4 Saturated & $0.25$ & No & $8$ & Gust $6.25$~m/s$^2$ + part. (steps 60--89) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_6dof_architecture_spotcheck.pdf}
+\caption{Selected 6-DOF collision-contrast case (R2, seed $12002$). (a) Final surviving swarm formation ($16$ alive, $8$ attrited at step $30$) with communication links, body thrust axes, and rotor tilt color scale. (b) Minimum ellipsoidal separation versus time: the proposed ISSf-inspired controller stays safe at $1.743$~m while Paper~\#2 breaches the $1.50$~m boundary at $1.394$~m. (c) Peak vehicle tilt (briefly exceeding the static hover-limit cap during transient maneuvers) and Leishman downwash acceleration.}
+\label{fig:spotcheck}
+\end{figure*}
+
+\subsection{Primary Four-Regime Benchmark Results}
+Fig.~\ref{fig:spotcheck} illustrates a selected bursty-link contrast case from the second regime on seed $12002$. Following quadrant loss, the proposed stack keeps ellipsoidal clearance above $1.74$~m. Over the same disturbance trace, Paper~\#2 drops below the safe threshold into a $1.394$~m downwash breach.
+
+Table~\ref{tab:main_results} and Fig.~\ref{fig:verdict} present the full paired sweep across all four regimes. Three core findings emerge clearly:
+\begin{enumerate}
+\item \textbf{RF quality vs.\ local, oracle, and Paper~\#2 baselines.} Full-rank Push-Sum beats Local 1-Hop MVDR by $+3.75$~dB in R2 and $+6.53$~dB in R3 (both Wilcoxon $p = 1.86\times 10^{-9}$). Note that Table~\ref{tab:main_results}'s $+0.0012$~dB R2 solver gap is a \emph{signed} mean across thirty seeds; in the matched convergence study at $K = 40$, mean absolute gap $|$gap$|$ is $0.235$~dB (asymptotic $K = 120$ floor $0.2217$~dB). Proposed Push-Sum trails Centralized Oracle MVDR by $0.90$~dB in R2 (raw $p = 0.0020$) and $1.01$~dB in R3 (raw $p = 0.0040$) due to trajectory and coherence differences. Its mean SINR sits slightly below Paper~\#2 by $0.20$~dB in R2 ($p = 0.36$) and $0.18$~dB in R3 ($p = 0.66$), neither significant. Absolute SINR remains negative across regimes because three $+30$~dB jammers dominate residual phase-decorrelation floors.
+\item \textbf{Safety gains with honest residual breaches.} In R2, ellipsoidal safety rises from $18/30$ (Paper~\#2) to $29/30$ ($p_{\mathrm{holm}} = 0.0205$ in the eight-test primary family; $p_{\mathrm{holm}} = 0.065$ inside the wider twenty-four-test ablation family), while Euclidean safety ($29/30$ vs.\ $22/30$) does not survive Holm correction ($p_{\mathrm{holm}} = 0.1953$). In R3, ellipsoidal safety climbs from $12/30$ to $27/30$ ($p_{\mathrm{holm}} = 0.0022$) and Euclidean safety climbs from $15/30$ to $28/30$ ($p_{\mathrm{holm}} = 0.0068$). Crucially, the proposed controller is \emph{not} breach-free: it logs one R2 breach (seed $12009$, $d_{\min}^{\mathrm{el}} = 1.293$~m) and three R3 ellipsoidal breaches (seeds $12000, 12004, 12009$; worst $1.301$~m). Meanwhile, Centralized Oracle and Static Matched Filter achieve $30/30$ in both regimes.
+\item \textbf{R4 actuator saturation and partition behavior.} Regime~4 injects opposing gusts peaking at $6.25$~m/s$^2$ per UAV, exceeding the $6.0$~m/s$^2$ thrust limit and producing up to $12.5$~m/s$^2$ ($5\,w_{\max}$) differential shear, alongside a forced partition over steps $60$--$89$. Every method collides ($0/30$ safe, worst clearance $0.05$--$0.10$~m), consistent with physical actuator saturation rather than graceful theoretical erosion. At the step-$75$ partition snapshot, only one of sixteen nodes remains sync-coherent across five components, yielding a constant $+2.30$~dB signed gap ($3.86$~dB mean magnitude) invariant to round count $K$.
+\end{enumerate}
+
+\begin{table*}[t]
+\centering
+\caption{Primary Four-Regime Paired Benchmark Results ($n = 30$ Seeds; Phase-2 CPU Timing Only, Excluding RF Airtime)}
+\label{tab:main_results}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llcccccccc@{}}
+\toprule
+Reg. & Method & SINR (dB) & Signed Gap$^\dagger$ & Safe E / El & Worst $d_{\min}^{\mathrm{el}}$ & $p_{05}\;d_{\min}^{\mathrm{el}}$ & QP Inf. & Bytes/Step & CPU ms$^\ddagger$ \\
+\midrule
+R1 & Proposed (Cheb., $K=24$)$^\S$ & $-1.53 \pm 0.65$ & $+0.0002$ & $30 / 30$ & $1.832$~m & $1.841$~m & $0.47\%$ & $305.0$~MB & $17.30$ \\
+R1 & Centralized Oracle & $-1.01 \pm 0.59$ & $+0.0740$ & $30 / 30$ & $1.802$~m & $1.810$~m & $1.22\%$ & $6.34$~KB & $1.55$ \\
+R1 & Paper~\#2 Non-ISSf & $-2.58 \pm 0.58$ & $+0.2123$ & $29 / 29$ & $1.330$~m & $1.563$~m & $9.87\%$ & $6.34$~KB & $1.03$ \\
+R1 & Local 1-Hop MVDR & $-5.64 \pm 0.57$ & $-4.1113$ & $30 / 30$ & $1.832$~m & $1.841$~m & $0.47\%$ & $13.0$~KB & $2.30$ \\
+R1 & Static Matched Filter & $-9.62 \pm 0.42$ & $-8.4404$ & $30 / 30$ & $1.823$~m & $1.824$~m & $1.18\%$ & $0$~B & $1.24$ \\
+\midrule
+R2 & Proposed Push-Sum & $-5.68 \pm 1.18$ & $+0.0012$ & $29 / 29$ & $1.293$~m & $1.642$~m & $3.72\%$ & $242.5$~MB & $17.30$ \\
+R2 & Centralized Oracle & $-4.77 \pm 1.27$ & $+0.2163$ & $30 / 30$ & $1.547$~m & $1.612$~m & $2.06\%$ & $3.98$~KB & $1.55$ \\
+R2 & Paper~\#2 Non-ISSf & $-5.48 \pm 1.08$ & $+0.5457$ & $22 / 18$ & $0.527$~m & $1.037$~m & $24.04\%$ & $3.98$~KB & $1.03$ \\
+R2 & Local 1-Hop MVDR & $-9.43 \pm 0.82$ & $-3.7486$ & $29 / 29$ & $1.293$~m & $1.642$~m & $3.72\%$ & $6.22$~KB & $2.30$ \\
+R2 & Static Matched Filter & $-11.51 \pm 0.80$ & $-5.7511$ & $30 / 30$ & $1.591$~m & $1.687$~m & $3.02\%$ & $0$~B & $1.24$ \\
+\midrule
+R3 & Proposed Push-Sum & $-6.53 \pm 1.66$ & $-0.6575$ & $28 / 27$ & $1.301$~m & $1.412$~m & $5.02\%$ & $198.6$~MB & $17.30$ \\
+R3 & Centralized Oracle & $-5.51 \pm 1.08$ & $+0.2369$ & $30 / 30$ & $1.523$~m & $1.647$~m & $2.80\%$ & $3.98$~KB & $1.55$ \\
+R3 & Paper~\#2 Non-ISSf & $-6.34 \pm 1.71$ & $+0.6470$ & $15 / 12$ & $0.787$~m & $0.825$~m & $27.78\%$ & $3.98$~KB & $1.03$ \\
+R3 & Local 1-Hop MVDR & $-13.05 \pm 1.56$ & $-7.1837$ & $28 / 27$ & $1.301$~m & $1.412$~m & $5.02\%$ & $5.09$~KB & $2.30$ \\
+R3 & Static Matched Filter & $-11.77 \pm 1.29$ & $-5.6717$ & $30 / 30$ & $1.588$~m & $1.673$~m & $4.05\%$ & $0$~B & $1.24$ \\
+\midrule
+R4 & Proposed Push-Sum & $-23.32 \pm 1.22$ & $+1.5904$ & $0 / 0$ & $0.049$~m & $0.095$~m & $39.03\%$ & $181.2$~MB & $17.30$ \\
+R4 & Centralized Oracle & $-23.96 \pm 1.94$ & $-0.0004$ & $0 / 0$ & $0.076$~m & $0.115$~m & $38.27\%$ & $3.98$~KB & $1.55$ \\
+R4 & Paper~\#2 Non-ISSf & $-24.75 \pm 1.49$ & $+0.0290$ & $0 / 0$ & $0.079$~m & $0.142$~m & $59.88\%$ & $3.98$~KB & $1.03$ \\
+R4 & Local 1-Hop MVDR & $-24.00 \pm 0.44$ & $+0.9130$ & $0 / 0$ & $0.049$~m & $0.095$~m & $39.03\%$ & $4.65$~KB & $2.30$ \\
+R4 & Static Matched Filter & $-24.74 \pm 1.33$ & $-0.3887$ & $0 / 0$ & $0.069$~m & $0.118$~m & $38.96\%$ & $0$~B & $1.24$ \\
+\bottomrule
+\multicolumn{10}{l}{\scriptsize $^\dagger$Signed mean gap vs.\ trajectory-matched marginal-Ruze reference (not an upper bound; R2 Push-Sum mean $|$gap$|$ is $0.235$~dB at $K=40$). $^\ddagger$Phase-2 R2 profiler (ctrl+BF only; excl.\ physics \& airtime).}\\
+\multicolumn{10}{l}{\scriptsize $^\S$R1 Proposed runs Chebyshev gossip ($K=24$, $305.0$~MB); Table~\ref{tab:abl_b}'s R1 row runs Push-Sum ($K=40$, $508.4$~MB). Python \texttt{tracemalloc} heap: $7.91$--$7.93$~MB (process RSS high-water: $3.96$~GB).}
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig2_regime_verdict_pareto.pdf}
+\caption{Four-regime paired benchmark ($n = 30$ seeds per regime). (a) Post-attrition mean SINR with $95\%$ confidence intervals. (b) Ellipsoidal downwash safety rate with exact Clopper--Pearson $95\%$ intervals, explicitly marking Proposed breach count in R2 ($29/30$, seed $12009$) and universal saturation in R4 ($0/30$).}
+\label{fig:verdict}
+\end{figure*}
+
+\subsection{\texorpdfstring{Ablation A: Nominal-Law, Barrier, and Proximity Decomposition}{Ablation A: Nominal-Law, Barrier, and Proximity Decomposition}}
+Because the proposed controller modifies barrier margins, proximity sensing, and nominal flocking together, we run a controlled decomposition. Two matched-nominal \texttt{LocalFlock} controls complement the four core arms. Every arm shares the identical centralized exact-CMT beamformer, as summarized in Table~\ref{tab:abl_a} and Fig.~\ref{fig:abl_a}.
+
+Matched-nominal testing clarifies where the safety improvement actually originates:
+\begin{itemize}
+\item \textbf{Nominal law drives most of the raw safety jump.} Swapping Paper~\#2's nominal law to \texttt{LocalFlock} velocity damping under identical non-ISSf margins improves ellipsoidal safety strongly ($10{:}1$, raw $p = 0.012$ in R2; $14{:}3$, raw $p = 0.013$ in R3; $10{:}0$, $p = 0.002$ with proximity in R2). That accounts for roughly $82$--$85\%$ of the raw $+36.7$ / $+43.3$ percentage-point gap seen between \texttt{ISSf\_NoProx} and \texttt{NonISSf\_NoProx}.
+\item \textbf{ISSf margins alone are non-significant on raw safe counts.} Comparing \texttt{ISSf\_NoProx} directly against matched-nominal \texttt{LocalFlock\_NonISSf\_NoProx} yields $3{:}1$ ($p = 0.625$) in R2 and $5{:}3$ ($p = 0.727$) in R3. With proximity active, the contrasts reverse slightly ($0{:}1$, $p = 1.00$ in R2; $1{:}3$, $p = 0.625$ in R3). Adding proximity sensing to Paper~\#2's nominal law likewise fails Holm correction (R2 ellip.\ $p_{\mathrm{holm}} = 1.00$; R3 ellip.\ $p_{\mathrm{holm}} = 0.631$; R3 euclid.\ $p_{\mathrm{holm}} = 0.118$).
+\item \textbf{ISSf margins sharply reduce QP infeasibility and rotor energy.} Relative to matched-nominal \texttt{LocalFlock}, ISSf-inspired barriers cut mean QP infeasible steps by $3.9\times$ ($89.4$ vs.\ $346.5$) to $4.0\times$ ($80.4$ vs.\ $323.9$) in R2, and by $2.6\times$ ($170.4$ vs.\ $435.2$) to $3.5\times$ ($108.5$ vs.\ $381.6$) in R3. They also trim R2 mean rotor energy by $0.50$--$0.52$~kJ ($16.32$ vs.\ $16.81$~kJ with proximity; $16.34$ vs.\ $16.86$~kJ without).
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Ablation A: Nominal-Law, Barrier, and Proximity Decomposition ($n = 30$, Identical Exact-CMT Beamformer)}
+\label{tab:abl_a}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+Reg. & Controller Arm & Safe E / El & $p_{05}\;d_{\min}^{\mathrm{el}}$ & Worst $d_{\min}^{\mathrm{el}}$ & QP Inf. & Rotor E (kJ) & Matched vs.\ \texttt{Flock*} \\
+\midrule
+R2 & \texttt{NonISSf\_NoProx} (Paper~\#2 nom.) & $22 / 18$ & $1.037$~m & $0.5268$~m & $519.3$ & $17.07$ & Nom.\ swap $10{:}1$ ($p=0.012$) \\
+R2 & \texttt{NonISSf\_PlusProx} (Paper~\#2 nom.) & $23 / 20$ & $0.957$~m & $0.7522$~m & $493.4$ & $17.00$ & Nom.\ swap $10{:}0$ ($p=0.002$) \\
+R2 & \texttt{ISSf\_NoProx} (\texttt{LocalFlock} nom.) & $30 / 29$ & $1.535$~m & $1.4997$~m$^\dagger$ & $89.4$ & $16.34$ & Margins $3{:}1$ ($p=0.625$) \\
+R2 & \texttt{ISSf\_PlusProx} (\texttt{LocalFlock} nom.) & $29 / 29$ & $1.642$~m & $1.2935$~m & $80.4$ & $16.32$ & Margins $0{:}1$ ($p=1.000$) \\
+R2 & \texttt{LocalFlock\_NonISSf\_NoProx}* & $28 / 27$ & $1.232$~m & $0.6490$~m & $346.5$ & $16.86$ & Reference control \\
+R2 & \texttt{LocalFlock\_NonISSf\_PlusProx}* & $30 / 30$ & $1.702$~m & $1.5696$~m & $323.9$ & $16.81$ & Reference control \\
+\midrule
+R3 & \texttt{NonISSf\_NoProx} (Paper~\#2 nom.) & $15 / 12$ & $0.825$~m & $0.7874$~m & $600.0$ & $17.20$ & Nom.\ swap $14{:}3$ ($p=0.013$) \\
+R3 & \texttt{NonISSf\_PlusProx} (Paper~\#2 nom.) & $26 / 20$ & $0.995$~m & $0.5312$~m & $563.7$ & $17.13$ & Nom.\ swap $9{:}1$ ($p=0.021$) \\
+R3 & \texttt{ISSf\_NoProx} (\texttt{LocalFlock} nom.) & $27 / 25$ & $1.371$~m & $0.5710$~m & $170.4$ & $16.60$ & Margins $5{:}3$ ($p=0.727$) \\
+R3 & \texttt{ISSf\_PlusProx} (\texttt{LocalFlock} nom.) & $28 / 27$ & $1.412$~m & $1.3009$~m & $108.5$ & $16.43$ & Margins $1{:}3$ ($p=0.625$) \\
+R3 & \texttt{LocalFlock\_NonISSf\_NoProx}* & $28 / 23$ & $1.413$~m & $1.2708$~m & $435.2$ & $17.05$ & Reference control \\
+R3 & \texttt{LocalFlock\_NonISSf\_PlusProx}* & $29 / 29$ & $1.634$~m & $1.3019$~m & $381.6$ & $16.96$ & Reference control \\
+\bottomrule
+\multicolumn{8}{l}{\scriptsize *Matched-nominal damping controls isolating nominal flocking law from Paper~\#2. $^\dagger$Exact $1.4997$~m is a marginal ellipsoidal breach on seed $12018$.}\\
+\multicolumn{8}{l}{\scriptsize Paired \texttt{ISSf\_NoProx} vs.\ \texttt{NonISSf\_NoProx} (changes both nominal law and margins): R2 El $11{:}0$ ($p_{\mathrm{holm}}=0.0215$), R3 El $13{:}0$ ($p_{\mathrm{holm}}=0.00586$).}
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig3_safety_2x2_disentanglement.pdf}
+\caption{Ablation A: safety isolation and matched-nominal \texttt{LocalFlock} controls across R2 and R3 ($n = 30$). (a) Ellipsoidal safety bars with Euclidean safety diamond markers. (b) Fifth-percentile minimum ellipsoidal clearance relative to the $1.50$~m limit. (c) Mean QP infeasible steps per rollout, showing a $3.9\times$--$4.0\times$ R2 and $2.6\times$--$3.5\times$ R3 reduction versus matched-nominal \texttt{LocalFlock}.}
+\label{fig:abl_a}
+\end{figure*}
+
+\subsection{Ablation B: Sub-100 KB/Step Beamforming Compression}
+Full-rank Push-Sum eliminates global covariance assembly, yet its Hermitian sufficient-statistic matrix incurs heavy radio traffic. In the bursty regime, it moves $242.5$~MB per step across unicast edges and $41.9$~MB per step under wireless broadcast. By contrast, the centralized oracle uses a single-hop gather of just $3.98$~KB per step, though that omits multi-hop relay traffic across the wider swarm span. Table~\ref{tab:abl_b} and Fig.~\ref{fig:abl_b} quantify five progressively compressed distributed modes verified to share bit-identical flight trajectories across the connected, bursty, and directed regimes.
+
+\begin{table*}[t]
+\centering
+\caption{Ablation B: Distributed Beamforming Compression, Dual-Metric Bandwidth, and R2 Serial Profiler ($n = 30$; Excludes RF Airtime)}
+\label{tab:abl_b}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Mode ($R_{\mathrm{tot}}$, $K$, msg B) & R1 $\Delta$L1 / Uni / Bcast & R2 $\Delta$L1 / Uni / Bcast & R2 Ratio & R3 $\Delta$L1 / Uni / Bcast & BF ms & Wall ms$^\dagger$ \\
+\midrule
+\texttt{push\_sum\_taylor6\_f64} ($84$, $40$, $58{,}480$) & $+4.11$ / $508.4$~MB / $56.1$~MB & $+3.75$ / $242.5$~MB / $41.9$~MB & $1.0\times$ & $+6.53$ / $198.6$~MB / $41.4$~MB & $18.38$ & $23.63$ \\
+\texttt{push\_sum\_lowrank\_d2\_f32} ($18$, $15$, $1{,}520$) & $+3.65$ / $2.20$~MB / $551.5$~KB & $+3.10$ / $1.49$~MB / $411.5$~KB & $162.7\times$ & $+5.96$ / $1.36$~MB / $406.9$~KB & $2.60$ & $8.89$ \\
+\texttt{push\_sum\_nystrom\_r4\_f32} ($12$, $15$, $728$) & $+2.86$ / $1.06$~MB / $266.4$~KB & $+2.64$ / $719.7$~KB / $198.8$~KB & $336.9\times$ & $+5.62$ / $658.7$~KB / $196.5$~KB & $2.11$ & $7.39$ \\
+\texttt{warm\_precond\_dual\_admm\_d2\_f32} ($18$, $10$, $144$) & $+2.34$ / $136.8$~KB / $36.5$~KB & $+1.16$ / $90.3$~KB / $27.1$~KB & $2{,}685\times$ & $-1.51$ / $65.8$~KB / $25.3$~KB & $3.03$ & $7.37$ \\
+\texttt{warm\_precond\_dual\_admm\_r4\_f32} ($12$, $8$, $96$) & $+1.55$ / $74.9$~KB / $20.0$~KB & $+0.75$ / $49.4$~KB / $14.8$~KB & $4{,}905.5\times$ & $-1.62$ / $36.0$~KB / $13.9$~KB & $2.57$ & $6.99$ \\
+\midrule
+Centralized Oracle ($0$, $1$, $249$--$396$)$^\ddagger$ & $+4.63$ / $6.34$~KB / $6.34$~KB & $+4.65$ / $3.98$~KB / $3.98$~KB & $60{,}865\times$ & $+7.54$ / $3.98$~KB / $3.98$~KB & $0.37$ & $7.23$ \\
+Local 1-Hop MVDR ($0$, $1$, $60$) & $0.00$ / $13.0$~KB / $1.44$~KB & $0.00$ / $6.22$~KB / $1.08$~KB & $38{,}987\times$ & $0.00$ / $5.09$~KB / $1.08$~KB & $1.26$ & $8.49$ \\
+\bottomrule
+\multicolumn{7}{l}{\scriptsize $\Delta$L1 = mean SINR gain (dB) over Local 1-Hop MVDR. Uni = directed edge-sum/step; Bcast = 1-hop broadcast/step (incl.\ $\kappa$ bytes). R2 Ratio vs.\ \texttt{push\_sum\_taylor6\_f64}.}\\
+\multicolumn{7}{l}{\scriptsize $^\dagger$Ablation-B profiler wall-clock/step (incl.\ 6-DOF physics, ctrl, BF; heap \texttt{tracemalloc} $7.92$--$7.96$~MB; process RSS $3.96$--$4.29$~GB). $^\ddagger$Single-hop gather; excludes multi-hop relays.}
+\end{tabular}}
+\end{table*}
+
+Two sharp operational regimes appear immediately:
+\begin{itemize}
+\item \textbf{Symmetric bursty links (R1, R2):} Preconditioned warm-started dual ADMM (\texttt{r4\_f32}) cuts R2 unicast traffic $4{,}905.5\times$ versus full-rank Taylor-6 to $49.4$~KB/step ($14.8$~KB/step broadcast, $2.57$~ms BF CPU, $6.99$~ms total wall-clock), trading $-3.00$~dB SINR ($-5.68 \to -8.68$~dB) to retain $+0.75$~dB over Local 1-Hop ($+1.55$~dB in R1). Note that Centralized Oracle still dominates on both payload ($3.98$~KB/step single-hop) and SINR ($+4.65$~dB) when a fusion node is available.
+\item \textbf{Asymmetric directed blackouts (R3):} Requiring mutual acknowledgments on directed links yields an analytic $57.8\%$ effective drop rate ($1 - 0.65^2$; measured active ACK'd edges fall to $43.6$ in R3 vs.\ $90.0$ in R2), collapsing dual ADMM to $-1.51$ and $-1.62$~dB below Local 1-Hop. By contrast, unidirectional \texttt{push\_sum\_nystrom\_r4\_f32} stays immune to asymmetry and achieves $+5.62$~dB over Local 1-Hop at $658.7$~KB unicast ($196.5$~KB broadcast) in R3 ($719.7$~KB / $198.8$~KB in R2).
+\end{itemize}
+Fig.~\ref{fig:abl_b}(b) shows the five-seed solver convergence curves after applying sync-root re-centering. By round $120$, the asymptotic residual reaches $0.0185$~dB under nominal links and $0.2217$~dB under bursty loss. Sync-root shifting therefore contains drift-induced truncation while leaving a small floor removable by bounded Nystr\"om bases.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig4_sub100kb_compression_pareto.pdf}
+\caption{Ablation B and solver convergence. (a) Log-scale payload per $50$~ms step (filled: unicast edge-sum; hollow: one-hop wireless broadcast) versus SINR gain over Local 1-Hop MVDR across R1--R3 ($n = 30$). Notice the R3 regime split: ACK-gated dual ADMM collapses under directed drops (analytic $57.8\%$ mutual drop rate) while unidirectional Push-Sum Nystr\"om gains $+5.62$~dB. (b) Mean magnitude solver gap across rounds ($n = 5$) showing M1 sync-root-shifted Taylor-6 floors and the step-$75$ snapshot inside the R4 partition window (steps $60$--$89$).}
+\label{fig:abl_b}
+\end{figure*}
+
+\subsection{Spherical-Manifold Radiation Patterns}
+Fig.~\ref{fig:patterns} visualizes near-field direction-cosine array patterns at the final step of seed $12000$ on a fine spherical grid. Every panel uses a MATLAB Parula colorscale anchored four decibels below the tenth-percentile noise floor so weak sidelobe structure stays visible. Grid spacing roughly matches the main beamwidth, so nearest-cell readouts capture coarse suppression rather than exact null bottoms. In the bursty regime, Proposed Push-Sum suppresses jammers to a mean level near $-16.4$~dB, compared with $-13.0$~dB for the centralized oracle. Under directed blackouts on seed $12000$, which also logs an ellipsoidal breach, one jammer remains elevated at $-4.3$~dB relative to peak. Exact per-panel ranges and sidelobe statistics appear in the figure caption and Table~\ref{tab:main_results}.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig5_spherical_parula_patterns.pdf}
+\caption{Spherical-manifold near-field ($R = 80$~m) radiation patterns on a $121\times 121$ direction-cosine grid ($du = 0.015$, $\approx 0.86^\circ$ vs.\ $1.17^\circ$ beamwidth; Nyquist quiescent PSL $\approx -2.6$~dBc) at step $119$ (seed $12000$), plotted in MATLAB Parula with shared noise-floor-anchored dynamic range ($p_{10} - 4$~dB to $0$~dB). (a) R2 Proposed Push-Sum (jammer levels $-11.5$ to $-22.8$~dB, mean $-16.4$~dB). (b) R2 Centralized Oracle ($-11.8$ to $-14.9$~dB, mean $-13.0$~dB). (c) R3 Proposed under $35\%$ directed drops (mean $-8.7$~dB; one jammer at $-4.3$~dB; seed $12000$ is an R3 breach seed at $1.486$~m). Stars mark target direction; crosses mark weaving jammers.}
+\label{fig:patterns}
+\end{figure*}
+
+\subsection{Independent Falsification and Reproducibility Audit}
+Every numerical claim is guarded by an automated test suite of $32/32$ passing independent falsification checks spanning eight categories:
+\begin{itemize}
+\item \textbf{F1 Distributed Exactness ($6$ tests):} Chebyshev, Push-Sum, and optimal-$\rho$ dual ADMM parity against dense MVDR+CMT, graph-partition breakdown, zero global $N \times N$ covariance allocation audit, and $7.07$~m translation shift invariance verifying sync-root re-centering.
+\item \textbf{F2 Channel and Push-Sum ($4$ tests):} Directed mass conservation, pairwise LCA clock variance, Gilbert--Elliott stationary drop rates, and Cholesky spatial wind correlation.
+\item \textbf{F3 Barrier Invariance ($3$ tests):} R2 spot check on selected seeds $12000$--$12002$ (breach seed $12009$ disclosed separately), R4 saturation breakdown, and direct three-way pinch infeasibility logging.
+\item \textbf{F4 6-DOF Mechanics ($6$ tests):} Quaternion unit norm across full rollouts, independent Hamilton exponential-map check, ventral $6$~cm lever-arm phase shift, momentum-theory hover power, sub-step work-energy balance, and Leishman wake sign/decay.
+\item \textbf{F5--F7 RF, RNG, Stability ($9$ tests):} Nyquist spherical PSL and Parseval power, bit-identical determinism, paired environment stream identity across methods, independent seed spawning, and NaN/Inf-free execution across R1--R4.
+\item \textbf{F8 Follow-Up Ablations ($4$ tests):} Distinct safety isolation arms, FITC local diagonal preservation, sub-$100$~KB/step warm dual ADMM gain and resonance stability lock ($\alpha_{\mathrm{or}} = 1.2$), and float32 Push-Sum wire accounting.
+\end{itemize}
+
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+Four practical constraints govern deployment beyond simulation. First, all consensus rounds execute synchronously within a single control step without medium-access airtime, contention, or queuing models. Because compressed dual broadcast traffic averages about $116$~B per vehicle per round, real radio scheduling remains an open hardware validation step. Second, the proximity sensor is idealized as omnidirectional with zero latency across four meters. Shorter-range or delayed onboard sensors warrant sensitivity testing. Third, the barrier infeasibility reduction relies on relaxed practical margins that still allow rare breaches. Indoor hardware validation, such as Crazyswarm downwash trials, is needed before safety-critical flight. Fourth, Ablation~B points toward a hybrid link-adaptive protocol: running compressed dual consensus while links stay symmetric, then falling back to unidirectional Push-Sum Nystr\"om during asymmetric blackouts.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We coupled rigid-body quadrotor dynamics, Leishman downwash wakes, and bursty wireless links to evaluate distributed adaptive beamforming and ISSf-inspired barrier control across four regimes. Matched-nominal decomposition showed that most of the raw safety improvement over Paper~\#2 comes from replacing the nominal flocking law. Meanwhile, ISSf-inspired barriers cut QP infeasibility severalfold and trimmed rotor energy. Compressing local kernel features with diagonal preservation, single-precision quantization, and warm skew-symmetric duals lowered bursty-regime unicast traffic sharply. That achieved $4{,}905.5\times$ compression versus full-rank gossip, down to $49.4$~KB unicast and $14.8$~KB broadcast per step. The trade-off is a $-3.00$~dB SINR cost relative to full-rank Push-Sum. Unidirectional Push-Sum Nystr\"om stayed resilient under severe directed blackouts. Although a single-hop centralized oracle remains dominant on payload and SINR when fusion nodes survive, these reproducible baselines characterize the real trade-offs governing decentralized swarm arrays.
+
+\section*{Acknowledgment}
+The author used AI assistance during code synthesis, benchmark scripting, figure generation, and manuscript prose drafting and editing. All physical derivations, simulation code, statistical tests, numerical receipts, and scientific conclusions were independently checked and verified by the author, who takes full responsibility for the final content.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
